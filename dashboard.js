@@ -308,10 +308,10 @@ function buildDashboardHtml(version, host, port) {
     <div class="card">
       <div class="section-title"><span>运行期设置（立即生效并自动保存）</span></div>
       <div class="field">
-        <label><input type="checkbox" id="cfg-rewind" checked /> 删楼 / 撤回改词自动重建干净会话（防串戏）</label>
+        <label><input type="checkbox" id="cfg-rewind" checked /> 有聊天标识时，删楼或回退自动重建会话</label>
       </div>
       <div class="field">
-        <label><input type="checkbox" id="cfg-reroll-cache" /> 纯重 Roll 保缓存省额度模式（Pro 号推荐）</label>
+        <label><input type="checkbox" id="cfg-reroll-cache" /> 消息和系统设定完全相同时，重抽保留会话</label>
       </div>
       <div class="field">
         <label><input type="checkbox" id="cfg-wb-delta" checked /> 动态世界书与数据库表格按行增量同步</label>
@@ -320,7 +320,7 @@ function buildDashboardHtml(version, host, port) {
         <label><input type="checkbox" id="cfg-thoughts" /> 输出思维链 &lt;think&gt; 标签</label>
       </div>
       <div class="field">
-        <label><input type="checkbox" id="cfg-inline-err" checked /> 在聊天气泡内显示中文排障提示</label>
+        <label><input type="checkbox" id="cfg-inline-err" checked /> 在错误提示中附加中文排查建议</label>
       </div>
       <div class="field">
         <div class="muted">单轮超时时间（秒，30 ~ 900）</div>

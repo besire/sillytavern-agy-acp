@@ -1,4 +1,4 @@
-// OpenAI 兼容 HTTP 桥：监听 127.0.0.1:8770，提供 SSE 10 秒心跳、单字符串输出封装 tool_calls 自动打包与楼层内报错展示
+// 本机 OpenAI 兼容桥。普通文字实时转发，输出工具只在整轮完成并通过验证后返回。
 import crypto from 'node:crypto';
 import http from 'node:http';
 import { createDashboardHandler } from './dashboard.js';
@@ -15,8 +15,23 @@ const PREFERRED_WRAPPER_NAMES = new Set([
 ]);
 const PREFERRED_ARG_KEYS = ['response', 'content', 'text', 'output', 'reply', 'story', 'message'];
 
+// SillyTavern 1.19.1 forwards only the HTTP reason phrase on non-streaming
+// upstream errors. Use fixed ASCII text here, never model or CLI output.
+const ERROR_TITLES = new Map([
+  ['model_selection_failed', 'AGY model selection failed'],
+  ['unsupported_output_tool', 'AGY unsupported output tool'],
+  ['invalid_tool_output', 'AGY invalid or incomplete tool output'],
+  ['prompt_timeout', 'AGY generation timed out'],
+  ['prompt_cancelled', 'AGY generation cancelled'],
+  ['incomplete_reply', 'AGY generation incomplete'],
+  ['empty_reply', 'AGY returned no assistant text'],
+  ['ACP_RPC_ERROR', 'AGY generation failed'],
+]);
+
 function sendJson(res, statusCode, payload) {
   if (res.headersSent || res.writableEnded) return;
+  const title = ERROR_TITLES.get(payload.error?.code);
+  if (title) res.statusMessage = title;
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -54,10 +69,6 @@ function finishSse(res) {
   } catch {
     // ignore
   }
-}
-
-function escapeJsonStringFragment(text) {
-  return JSON.stringify(String(text)).slice(1, -1);
 }
 
 function readJsonBody(req) {
@@ -118,72 +129,94 @@ function isChatCompletionsRoute(pathname) {
   return pathname === '/chat/completions' || pathname.endsWith('/chat/completions');
 }
 
-/**
- * 识别酒馆预设/扩展传入的单字符串输出封装型工具（如 submit_story_output({ response })、izumi_content({ content })）。
- * 若匹配则返回 `{ toolName, argKey }`，让纯文本回复实时封装为标准 OpenAI `tool_calls` 避免空回。
- * @param {any} body
- * @returns {{ toolName: string, argKey: string } | null}
- */
-export function detectOutputToolWrapper(body) {
+const SCHEMA_ANNOTATIONS = ['title', 'description', 'default', 'examples', '$comment', '$schema'];
+const OBJECT_FIELDS = new Set([...SCHEMA_ANNOTATIONS, 'type', 'properties', 'required', 'additionalProperties']);
+const STRING_FIELDS = new Set([...SCHEMA_ANNOTATIONS, 'type', 'minLength', 'maxLength', 'enum', 'const']);
+const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function invalidTool(message) {
+  return Object.assign(new Error(message), { code: 'unsupported_output_tool', statusCode: 400 });
+}
+
+function matchesStringSchema(schema, text) {
+  if (schema.const !== undefined && text !== schema.const) return false;
+  if (schema.enum && !schema.enum.includes(text)) return false;
+  if (schema.minLength === undefined && schema.maxLength === undefined) return true;
+  const length = Array.from(text).length; // JSON Schema counts Unicode code points.
+  return length >= (schema.minLength ?? 0) && length <= (schema.maxLength ?? Infinity);
+}
+
+// Only accept constraints we can check for the actual one-property object we send.
+function parseWrapper(tool) {
+  const { name, parameters } = tool.function;
+  const props = parameters?.properties;
+  const required = parameters?.required === undefined ? [] : parameters.required;
+  const extra = parameters?.additionalProperties;
+  if (tool.type !== 'function' || !isObject(parameters) || !isObject(props) ||
+      (parameters.type !== undefined && parameters.type !== 'object') ||
+      Object.keys(parameters).some(k => !OBJECT_FIELDS.has(k)) ||
+      (extra !== undefined && typeof extra !== 'boolean' && !isObject(extra)) ||
+      !Array.isArray(required) || required.length > 1) {
+    throw invalidTool(`输出工具 ${name} 仅支持一个字符串参数，无法满足该对象结构或必填字段。`);
+  }
+  const strings = Object.keys(props).filter(k => props[k]?.type === 'string');
+  const argKey = required.length ? required[0] :
+    (strings.length === 1 ? strings[0] : PREFERRED_ARG_KEYS.find(k => strings.includes(k)));
+  if (!argKey || !strings.includes(argKey)) {
+    throw invalidTool(`无法确定输出工具 ${name} 的字符串参数。`);
+  }
+  const schema = props[argKey];
+  const { minLength = 0, maxLength = Infinity } = schema;
+  if (Object.keys(schema).some(k => !STRING_FIELDS.has(k)) ||
+      !Number.isSafeInteger(minLength) || minLength < 0 ||
+      (schema.maxLength !== undefined && !Number.isSafeInteger(maxLength)) || maxLength < minLength ||
+      (schema.enum !== undefined && (!Array.isArray(schema.enum) || !schema.enum.some(x => typeof x === 'string'))) ||
+      (schema.const !== undefined && typeof schema.const !== 'string')) {
+    throw invalidTool(`输出工具 ${name} 的字符串约束不受支持。`);
+  }
+  const values = schema.const !== undefined ? [schema.const] : schema.enum;
+  if (maxLength === 0 || (values && !values.some(value =>
+    typeof value === 'string' && value.trim() && matchesStringSchema(schema, value)))) {
+    throw invalidTool(`输出工具 ${name} 的约束不允许任何非空正文。`);
+  }
+  return { toolName: name, argKey, schema };
+}
+
+/** Single-string output adapters only. Describing a normal tool never authorizes calling it. */
+export function detectOutputToolWrapper(body, aliases = []) {
+  const choice = body?.tool_choice ?? 'auto';
+  if (choice === 'none') return null;
   const tools = Array.isArray(body?.tools) ? body.tools : [];
-  if (tools.length === 0) return null;
-
-  const pickSingleStringArg = (tool) => {
-    const fn = tool?.function;
-    if (!fn || typeof fn.name !== 'string' || !fn.name.trim()) return null;
-    const props = fn.parameters?.properties;
-    if (!props || typeof props !== 'object') return null;
-
-    const entries = Object.entries(props);
-    const stringKeys = entries
-      .filter(([, schema]) => schema && typeof schema === 'object' && schema.type === 'string')
-      .map(([k]) => k);
-
-    if (stringKeys.length === 0) return null;
-
-    const required = Array.isArray(fn.parameters?.required) ? fn.parameters.required : [];
-    const requiredStringKeys = required.filter((k) => stringKeys.includes(k));
-
-    if (entries.length === 1 && stringKeys.length === 1) {
-      return { toolName: fn.name, argKey: stringKeys[0] };
+  const allowed = new Set([...PREFERRED_WRAPPER_NAMES, ...aliases]);
+  const candidates = tools.filter(t => allowed.has(t?.function?.name));
+  if (isObject(choice)) {
+    const name = choice.function?.name;
+    const matches = candidates.filter(t => t.function.name === name);
+    if (choice.type !== 'function' || matches.length !== 1) {
+      throw invalidTool('指定的函数必须是请求中唯一匹配且已登记的输出工具。');
     }
-    if (requiredStringKeys.length === 1) {
-      return { toolName: fn.name, argKey: requiredStringKeys[0] };
-    }
-    for (const pref of PREFERRED_ARG_KEYS) {
-      if (stringKeys.includes(pref) && PREFERRED_WRAPPER_NAMES.has(fn.name)) {
-        return { toolName: fn.name, argKey: pref };
-      }
-    }
-    return null;
-  };
-
-  // 1. 优先尊重显式 tool_choice 指定的函数
-  const forcedName =
-    body?.tool_choice && typeof body.tool_choice === 'object'
-      ? body.tool_choice.function?.name
-      : null;
-  if (typeof forcedName === 'string' && forcedName) {
-    const matched = tools.find((t) => t?.function?.name === forcedName);
-    if (matched) {
-      return pickSingleStringArg(matched);
-    }
+    return parseWrapper(matches[0]);
   }
-
-  // 2. 单工具且为单字符串输出封装函数
-  if (tools.length === 1) {
-    return pickSingleStringArg(tools[0]);
+  if (choice === 'required') {
+    if (candidates.length !== 1) throw invalidTool('必选工具模式需要唯一的已登记输出工具。');
+  } else if (choice !== 'auto') {
+    throw invalidTool('不支持该 tool_choice。');
   }
-
-  // 3. 多工具列表中包含已知输出封装工具
-  for (const tool of tools) {
-    if (PREFERRED_WRAPPER_NAMES.has(tool?.function?.name)) {
-      const picked = pickSingleStringArg(tool);
-      if (picked) return picked;
-    }
+  if (!candidates.length) return null;
+  const [selected] = candidates;
+  if (candidates.some(t => t !== selected && t.function.name === selected.function.name)) {
+    throw invalidTool('请求中有重名的输出工具。');
   }
+  return parseWrapper(selected);
+}
 
-  return null;
+function validateOutput(wrapper, result) {
+  if (result.finishReason !== 'stop' || result.stopReason !== 'end_turn' ||
+      !matchesStringSchema(wrapper.schema, result.text)) {
+    throw Object.assign(new Error('回复未完成或不符合输出工具的参数约束，未发送工具调用。'), {
+      code: 'invalid_tool_output',
+    });
+  }
 }
 
 const SAFETY_KEYWORDS_RE =
@@ -298,7 +331,7 @@ export function humanizeAgyError(err) {
 }
 
 /**
- * 当模型正常结束但未产出任何正文时，分析原因并生成友好的中文提示（重点覆盖静默撞甲空回）。
+ * 没有收到助手正文时，根据本轮实际返回的事件生成提示。
  * @param {any} result
  * @returns {string}
  */
@@ -329,22 +362,34 @@ export function buildEmptyReplyNotice(result) {
   }
 
   if (result.thoughtChars > 0) {
-    return (
-      `[AGY 提示：思考到一半中断（疑似撞甲或格式卡住）]\n` +
-      `模型在后台思考了 ${result.thoughtChars} 字却没吐出正文，最常见的原因是思考过程中撞上了模型的安全护甲被掐断，或者被复杂的预设标签绕晕了。\n` +
-      '建议：直接重Roll一次，或把上一句话稍微改委婉一点再试。'
-    );
+    return '本轮仅收到思考内容，没有收到助手正文。请检查上游返回信息后重试。';
   }
 
-  return (
-    '[AGY 提示：模型返回了空内容（大概率撞了输入护甲）]\n' +
-    '本轮模型既没有思考也没有输出正文，最常见的原因是最新一楼、角色卡或刚触发的世界书里包含敏感词，直接触发了上游输入拦截（PROHIBITED_CONTENT）。\n' +
-    '建议：检查刚发出去的那句话或最新触发的世界书，稍微改委婉一点再重发。'
-  );
+  return '本轮没有收到助手正文，未提交本轮记录。请检查上游返回信息后重试。';
 }
 
-function buildTimeoutTailNotice() {
-  return '\n\n[AGY 提示：本轮生成已达到单轮超时上限自动收尾；如果经常写超长文被截断，可以在右上角「扩展 → AGY ACP 控制台」里把单轮超时秒数调大]';
+function turnError(result, inlineErrors) {
+  const code = result.failureCode;
+  let message;
+  if (code === 'prompt_timeout') {
+    message = '本轮生成超时，回复未完成。请检查连接或调整单轮超时设置。';
+  } else if (code === 'prompt_cancelled') {
+    message = '本轮生成已取消，回复未完成。';
+  } else if (code === 'empty_reply') {
+    message = inlineErrors ? buildEmptyReplyNotice(result) : 'ACP returned no assistant text.';
+  } else {
+    message = `本轮生成未完成（${result.stopReason}）。`;
+  }
+  return Object.assign(new Error(message), { code, statusCode: result.timedOut ? 504 : 502 });
+}
+
+function describeFailure(err, inlineErrors) {
+  if (err.code === 'model_selection_failed') {
+    const reason = err.timedOut ? '选模超时' : '选模失败';
+    return `${reason}，本轮未发送生成请求。${sanitizeRawSnippet(err.message)}`;
+  }
+  if (err.statusCode || err.code === 'invalid_tool_output') return err.message;
+  return inlineErrors ? humanizeAgyError(err) : `AGY ACP error: ${sanitizeRawSnippet(err.message)}`;
 }
 
 /**
@@ -372,7 +417,7 @@ export function createBridgeServer({
 
   const handleDashboardRoute = dashboardOptions
     ? createDashboardHandler({
-        version: dashboardOptions.version || '1.1.13',
+        version: dashboardOptions.version || '1.1.14-p0.1',
         host,
         port,
         sessionPool,
@@ -515,394 +560,125 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
     ? body.model.trim()
     : 'gemini-4-neon-medium';
   const stream = Boolean(body.stream);
-  const completionId = `chatcmpl-${crypto.randomBytes(12).toString('hex')}`;
-  const created = Math.floor(Date.now() / 1000);
-  const toolWrapper = detectOutputToolWrapper(body);
-  const toolCallId = toolWrapper ? `call_${crypto.randomBytes(10).toString('hex')}` : null;
   const runtimeOptions = getRuntimeOptions();
   const inlineErrors = runtimeOptions?.inlineErrors !== false;
-  const heartbeatMs = Math.max(5000, Number(runtimeOptions?.heartbeatMs || 10_000));
-
-  if (Array.isArray(body?.tools) && body.tools.length > 0 && !toolWrapper) {
-    log('WARN', 'bridge_non_wrapper_tools_ignored', {
-      model,
-      toolCount: body.tools.length,
-    });
-    sessionPool.addWarning?.(
-      'background_tools_detected',
-      `检测到请求携带了 ${body.tools.length} 个工具调用定义，可能是开启了「函数调用」或有后台扩展（如记忆表/总结/神谕）在自动偷跑请求，会导致额度成倍消耗！建议关闭酒馆「函数调用」及后台自动生成插件。`,
-    );
-  }
-
-  // 监听 res.on('close') 且检查 !res.writableEnded，避免 Node 读完请求体即误触中止
-  const abortController = new AbortController();
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      abortController.abort();
-    }
-  });
-
-  if (stream) {
-    let sseStarted = false;
-    let toolArgsOpened = false;
-    let emittedTextChars = 0;
-
-    const ensureSseOpen = () => {
-      if (sseStarted || res.writableEnded || res.destroyed) return;
-      sseStarted = true;
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      });
-
-      if (toolWrapper) {
-        toolArgsOpened = true;
-        writeSseFrame(res, {
-          id: completionId,
-          object: 'chat.completion.chunk',
-          created,
-          model,
-          choices: [
-            {
-              index: 0,
-              delta: {
-                role: 'assistant',
-                content: null,
-                tool_calls: [
-                  {
-                    index: 0,
-                    id: toolCallId,
-                    type: 'function',
-                    function: {
-                      name: toolWrapper.toolName,
-                      arguments: `{"${escapeJsonStringFragment(toolWrapper.argKey)}":"`,
-                    },
-                  },
-                ],
-              },
-              finish_reason: null,
-            },
-          ],
-        });
-      } else {
-        writeSseFrame(res, {
-          id: completionId,
-          object: 'chat.completion.chunk',
-          created,
-          model,
-          choices: [
-            {
-              index: 0,
-              delta: { role: 'assistant', content: '' },
-              finish_reason: null,
-            },
-          ],
-        });
-      }
-    };
-
-    const emitTextDelta = (deltaText) => {
-      if (!deltaText || abortController.signal.aborted || res.writableEnded || res.destroyed) return;
-      ensureSseOpen();
-      emittedTextChars += deltaText.length;
-
-      if (toolWrapper) {
-        writeSseFrame(res, {
-          id: completionId,
-          object: 'chat.completion.chunk',
-          created,
-          model,
-          choices: [
-            {
-              index: 0,
-              delta: {
-                tool_calls: [
-                  {
-                    index: 0,
-                    function: {
-                      arguments: escapeJsonStringFragment(deltaText),
-                    },
-                  },
-                ],
-              },
-              finish_reason: null,
-            },
-          ],
-        });
-      } else {
-        writeSseFrame(res, {
-          id: completionId,
-          object: 'chat.completion.chunk',
-          created,
-          model,
-          choices: [
-            {
-              index: 0,
-              delta: { content: deltaText },
-              finish_reason: null,
-            },
-          ],
-        });
-      }
-    };
-
-    // 立即建立 SSE 并启动 10 秒空内容心跳包，防止冷启动/长思考穿透反代或 Cloudflare Tunnel 100s 超时断连
-    ensureSseOpen();
-    const heartbeatTimer = setInterval(() => {
-      if (abortController.signal.aborted || res.writableEnded || res.destroyed) return;
-      if (toolWrapper) {
-        writeSseFrame(res, {
-          id: completionId,
-          object: 'chat.completion.chunk',
-          created,
-          model,
-          choices: [
-            {
-              index: 0,
-              delta: { tool_calls: [{ index: 0, function: { arguments: '' } }] },
-              finish_reason: null,
-            },
-          ],
-        });
-      } else {
-        writeSseFrame(res, {
-          id: completionId,
-          object: 'chat.completion.chunk',
-          created,
-          model,
-          choices: [
-            {
-              index: 0,
-              delta: { content: '' },
-              finish_reason: null,
-            },
-          ],
-        });
-      }
-    }, heartbeatMs);
-
-    try {
-      const result = await sessionPool.runChatTurn({
-        messages,
-        model,
-        signal: abortController.signal,
-        onChunk: (deltaText) => {
-          emitTextDelta(deltaText);
-        },
-      });
-
-      if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
-        return;
-      }
-
-      if (inlineErrors) {
-        if (emittedTextChars === 0) {
-          const notice = buildEmptyReplyNotice(result);
-          if (notice) {
-            emitTextDelta(notice);
-          }
-        } else if (result.timedOut) {
-          emitTextDelta(buildTimeoutTailNotice());
-        }
-      }
-
-      if (toolWrapper && toolArgsOpened) {
-        writeSseFrame(res, {
-          id: completionId,
-          object: 'chat.completion.chunk',
-          created,
-          model,
-          choices: [
-            {
-              index: 0,
-              delta: {
-                tool_calls: [{ index: 0, function: { arguments: '"}' } }],
-              },
-              finish_reason: null,
-            },
-          ],
-        });
-      }
-
-      writeSseFrame(res, {
-        id: completionId,
-        object: 'chat.completion.chunk',
-        created,
-        model,
-        choices: [
-          {
-            index: 0,
-            delta: {},
-            finish_reason: toolWrapper ? 'tool_calls' : (result.finishReason || 'stop'),
-          },
-        ],
-      });
-      finishSse(res);
-    } catch (err) {
-      log('ERROR', 'bridge_stream_error', { model, error: err.message });
-      if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
-        return;
-      }
-      if (inlineErrors) {
-        const friendly = humanizeAgyError(err);
-        emitTextDelta(emittedTextChars > 0 ? `\n\n${friendly}` : friendly);
-        if (toolWrapper && toolArgsOpened) {
-          writeSseFrame(res, {
-            id: completionId,
-            object: 'chat.completion.chunk',
-            created,
-            model,
-            choices: [
-              {
-                index: 0,
-                delta: { tool_calls: [{ index: 0, function: { arguments: '"}' } }] },
-                finish_reason: null,
-              },
-            ],
-          });
-        }
-        writeSseFrame(res, {
-          id: completionId,
-          object: 'chat.completion.chunk',
-          created,
-          model,
-          choices: [
-            {
-              index: 0,
-              delta: {},
-              finish_reason: toolWrapper ? 'tool_calls' : 'stop',
-            },
-          ],
-        });
-        finishSse(res);
-      } else {
-        writeSseFrame(res, {
-          error: {
-            message: `AGY ACP error: ${err.message}`,
-            type: 'server_error',
-          },
-        });
-        finishSse(res);
-      }
-    } finally {
-      clearInterval(heartbeatTimer);
-    }
+  const aliases = (process.env.AGY_ACP_OUTPUT_TOOLS || '').split(',').map(s => s.trim()).filter(Boolean);
+  let wrapper;
+  try {
+    wrapper = detectOutputToolWrapper(body, aliases);
+  } catch (err) {
+    sendJson(res, 400, { error: { type: 'invalid_request_error', code: err.code, message: err.message } });
     return;
   }
 
-  // 非流式响应
+  if (!wrapper && body.tool_choice !== 'none' && Array.isArray(body.tools) && body.tools.length) {
+    log('WARN', 'bridge_non_wrapper_tools_ignored', { model, toolCount: body.tools.length });
+    sessionPool.addWarning?.('background_tools_detected',
+      '只支持已登记的单字符串输出工具。本次忽略了普通工具定义，回复将以文本返回。');
+  }
+
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+  const disconnected = () => controller.signal.aborted || res.writableEnded || res.destroyed;
+  const completion = {
+    id: `chatcmpl-${crypto.randomBytes(12).toString('hex')}`,
+    created: Math.floor(Date.now() / 1000),
+    object: stream ? 'chat.completion.chunk' : 'chat.completion',
+  };
+  let heartbeat;
+  let sentText = false;
+  // SillyTavern creates an assistant message as soon as it receives a 200 stream.
+  const openStream = () => {
+    if (res.headersSent) return;
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+  };
+  const chunk = (delta, finish_reason = null) => {
+    openStream();
+    writeSseFrame(res, { ...completion, choices: [{ index: 0, delta, finish_reason }] });
+  };
+  if (stream) {
+    heartbeat = setInterval(() => {
+      if (disconnected()) return;
+      // The paired ST extension sends a scope. Keep its local HTTP connection alive
+      // without committing a 200 until text or a validated tool call is available.
+      if (!res.headersSent && req.headers['x-agy-scope']) {
+        res.writeProcessing();
+        return;
+      }
+      openStream();
+      res.write(': keep-alive\n\n');
+    }, Math.max(5000, Number(runtimeOptions?.heartbeatMs || 10_000)));
+  }
+
   try {
     const result = await sessionPool.runChatTurn({
       messages,
       model,
-      signal: abortController.signal,
+      scope: req.headers['x-agy-scope'],
+      signal: controller.signal,
+      onStart: start => { completion.model = start.model; },
+      onChunk: stream && !wrapper ? text => {
+        if (!text || disconnected()) return;
+        if (!sentText) chunk({ role: 'assistant', content: '' });
+        sentText = true;
+        chunk({ content: text });
+      } : undefined,
+      validateReply: wrapper ? reply => validateOutput(wrapper, reply) : undefined,
     });
+    if (disconnected()) return;
+    if (result.failureCode) throw turnError(result, inlineErrors);
+    completion.model = result.model;
 
-    if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
+    const message = { role: 'assistant', content: result.text };
+    let finishReason = result.finishReason;
+    if (wrapper) {
+      message.content = null;
+      message.tool_calls = [{
+        ...(stream ? { index: 0 } : {}),
+        id: `call_${crypto.randomBytes(10).toString('hex')}`,
+        type: 'function',
+        function: {
+          name: wrapper.toolName,
+          arguments: JSON.stringify({ [wrapper.argKey]: result.text }),
+        },
+      }];
+      finishReason = 'tool_calls';
+    }
+
+    if (stream) {
+      if (wrapper || !sentText) chunk(message);
+      chunk({}, finishReason);
       return;
     }
-
-    let finalText = result.text;
-    if (inlineErrors) {
-      if (!finalText.trim()) {
-        const notice = buildEmptyReplyNotice(result);
-        if (notice) finalText = notice;
-      } else if (result.timedOut) {
-        finalText += buildTimeoutTailNotice();
-      }
-    }
-
-    const promptTokens = result.usage?.inputTokens ?? 0;
-    const completionTokens = result.usage?.outputTokens ?? 0;
-    const totalTokens = result.usage?.totalTokens ?? promptTokens + completionTokens;
-
-    const message = toolWrapper
-      ? {
-          role: 'assistant',
-          content: null,
-          tool_calls: [
-            {
-              id: toolCallId,
-              type: 'function',
-              function: {
-                name: toolWrapper.toolName,
-                arguments: JSON.stringify({ [toolWrapper.argKey]: finalText }),
-              },
-            },
-          ],
-        }
-      : {
-          role: 'assistant',
-          content: finalText,
-        };
-
+    const input = result.usage?.inputTokens ?? 0;
+    const output = result.usage?.outputTokens ?? 0;
     sendJson(res, 200, {
-      id: completionId,
-      object: 'chat.completion',
-      created,
-      model,
-      choices: [
-        {
-          index: 0,
-          message,
-          finish_reason: toolWrapper ? 'tool_calls' : (result.finishReason || 'stop'),
-        },
-      ],
+      ...completion,
+      choices: [{ index: 0, message, finish_reason: finishReason }],
       usage: {
-        prompt_tokens: promptTokens,
-        completion_tokens: completionTokens,
-        total_tokens: totalTokens,
+        prompt_tokens: input,
+        completion_tokens: output,
+        total_tokens: result.usage?.totalTokens ?? input + output,
       },
     });
   } catch (err) {
-    log('ERROR', 'bridge_nonstream_error', { model, error: err.message });
-    if (abortController.signal.aborted || res.headersSent) return;
-
-    if (inlineErrors) {
-      const errText = humanizeAgyError(err);
-      const message = toolWrapper
-        ? {
-            role: 'assistant',
-            content: null,
-            tool_calls: [
-              {
-                id: toolCallId,
-                type: 'function',
-                function: {
-                  name: toolWrapper.toolName,
-                  arguments: JSON.stringify({ [toolWrapper.argKey]: errText }),
-                },
-              },
-            ],
-          }
-        : {
-            role: 'assistant',
-            content: errText,
-          };
-
-      sendJson(res, 200, {
-        id: completionId,
-        object: 'chat.completion',
-        created,
-        model,
-        choices: [
-          {
-            index: 0,
-            message,
-            finish_reason: toolWrapper ? 'tool_calls' : 'stop',
-          },
-        ],
-        usage: {
-          prompt_tokens: 0,
-          completion_tokens: 0,
-          total_tokens: 0,
-        },
-      });
-      return;
-    }
-
-    sendOpenAiError(res, 502, `AGY ACP error: ${err.message}`, 'server_error');
+    if (disconnected()) return;
+    log('ERROR', 'bridge_completion_failed', { model, code: err.code, error: err.message });
+    let message = describeFailure(err, inlineErrors);
+    if (sentText && !message.includes('未完成')) message = '本轮回复未完成。' + message;
+    const type = err.statusCode === 400 ? 'invalid_request_error' : 'server_error';
+    const error = { type, code: err.code || 'generation_failed', message };
+    if (stream && res.headersSent) writeSseFrame(res, { error });
+    else sendJson(res, err.statusCode || (err.timedOut ? 504 : 502), { error });
+  } finally {
+    clearInterval(heartbeat);
+    if (stream && res.headersSent && !disconnected()) finishSse(res);
   }
 }

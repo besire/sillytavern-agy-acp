@@ -793,6 +793,7 @@ export class AcpClient extends EventEmitter {
     }
 
     this.sessionId = result.sessionId;
+    this.currentModel = result.models?.currentModelId || null;
     this.availableModels = Array.isArray(result.models?.availableModels)
       ? result.models.availableModels
       : [];
@@ -816,15 +817,16 @@ export class AcpClient extends EventEmitter {
   }
 
   /**
-   * 切换当前会话模型（失败不致命，仅记日志）。
+   * 只在 ACP 确认后更新模型。拒绝保留上次确认值，超时等不确定结果必须重新选模。
    * @param {string} modelId
    */
   async setModel(modelId) {
-    if (!modelId || !this.sessionId) return;
-    if (this.currentModel === modelId) return;
+    if (!this.sessionId || !modelId) throw new Error('ACP model and session are required');
+    if (this.currentModel === modelId) return this.currentModel;
 
+    const lastConfirmedModel = this.currentModel;
     try {
-      await this.request(
+      const result = await this.request(
         'session/set_model',
         {
           sessionId: this.sessionId,
@@ -832,19 +834,36 @@ export class AcpClient extends EventEmitter {
         },
         15_000,
       );
+      if (!result || typeof result !== 'object' || Array.isArray(result)) {
+        throw new Error('ACP did not acknowledge the selected model');
+      }
+      const selected = result.models?.currentModelId ?? result.currentModelId;
+      if (selected != null && selected !== modelId) {
+        throw new Error('ACP confirmed a different model');
+      }
       this.currentModel = modelId;
       this.log('INFO', 'acp_model_set', {
         chatKey: this.chatKey,
         sessionId: this.sessionId,
         modelId,
       });
-    } catch (err) {
-      this.log('WARN', 'acp_model_set_failed', {
+      return this.currentModel;
+    } catch (cause) {
+      if (cause.code !== 'ACP_RPC_ERROR') this.currentModel = null;
+      const details = {
+        code: 'model_selection_failed',
+        stage: 'session/set_model',
+        requestedModel: modelId,
+        lastConfirmedModel,
+        timedOut: cause.code === 'ACP_REQUEST_TIMEOUT',
+      };
+      this.log('ERROR', 'acp_model_set_failed', {
         chatKey: this.chatKey,
         sessionId: this.sessionId,
-        modelId,
-        error: err.message,
+        ...details,
+        error: cause.message,
       });
+      throw Object.assign(new Error(`ACP model selection failed: ${cause.message}`, { cause }), details);
     }
   }
 
@@ -864,9 +883,13 @@ export class AcpClient extends EventEmitter {
     if (!this.isAlive()) {
       throw new Error('ACP client subprocess is not alive');
     }
+    if (signal?.aborted) {
+      return { text: '', stopReason: 'cancelled', aborted: true, timedOut: false, usage: null };
+    }
 
     const emitThoughts = includeThoughts !== undefined ? Boolean(includeThoughts) : this.includeThoughts;
     let fullText = '';
+    let hasAssistantText = false;
     let thoughtChars = 0;
     let permissionDeniedCount = 0;
     let stderrHint = '';
@@ -877,6 +900,7 @@ export class AcpClient extends EventEmitter {
     this.activeTurn = {
       onMessageChunk: (delta) => {
         if (streamingStopped || !delta) return;
+        if (delta.trim()) hasAssistantText = true;
         fullText += delta;
         if (typeof onChunk === 'function') {
           onChunk(delta);
@@ -949,10 +973,14 @@ export class AcpClient extends EventEmitter {
       const winner = await Promise.race([rpcPromise, timeoutPromise, abortPromise]);
 
       if (winner && winner.__interrupted) {
+        // Do not let a slow cancellation acknowledgement change a user stop into a timeout.
+        clearTimeout(turnTimer);
+        let graceTimer;
         const settled = await Promise.race([
-          rpcPromise.then(() => true).catch(() => true),
-          new Promise((r) => setTimeout(() => r(false), 4000)),
+          rpcPromise.then(() => true, () => true),
+          new Promise((r) => { graceTimer = setTimeout(() => r(false), 4000); }),
         ]);
+        clearTimeout(graceTimer);
         if (!settled) {
           this.pending.delete(rpcId);
           this.log('WARN', 'acp_cancel_unresponsive_killing', {
@@ -965,7 +993,7 @@ export class AcpClient extends EventEmitter {
         return {
           text: fullText,
           stopReason: timedOut ? 'timeout' : 'cancelled',
-          finishReason: timedOut ? 'length' : 'stop',
+          finishReason: null,
           usage: null,
           timedOut,
           aborted,
@@ -977,11 +1005,12 @@ export class AcpClient extends EventEmitter {
 
       return {
         text: fullText,
-        stopReason: winner?.stopReason || 'end_turn',
-        finishReason: winner?.stopReason === 'max_tokens' ? 'length' : 'stop',
+        hasAssistantText,
+        stopReason: winner?.stopReason || 'unknown',
+        finishReason: winner?.stopReason === 'max_tokens' ? 'length' : winner?.stopReason === 'end_turn' ? 'stop' : null,
         usage: winner?.usage || null,
         timedOut: false,
-        aborted: false,
+        aborted: winner?.stopReason === 'cancelled',
         permissionDeniedCount,
         thoughtChars,
         stderrHint: stderrHint.slice(0, 600),
@@ -1028,7 +1057,9 @@ export class AcpClient extends EventEmitter {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`ACP request "${method}" timed out after ${timeoutMs}ms`));
+        reject(Object.assign(new Error(`ACP request "${method}" timed out after ${timeoutMs}ms`), {
+          code: 'ACP_REQUEST_TIMEOUT',
+        }));
       }, timeoutMs);
 
       promise.then(
@@ -1206,6 +1237,7 @@ export class AcpClient extends EventEmitter {
       if (Object.hasOwn(msg, 'error') && msg.error) {
         const errMsg = msg.error.message || JSON.stringify(msg.error);
         const rpcErr = new Error(`ACP RPC error (${entry.method}): ${errMsg}`);
+        rpcErr.code = 'ACP_RPC_ERROR';
         if (this.recentStderr) {
           rpcErr.stderrHint = this.recentStderr;
         }

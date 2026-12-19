@@ -1,4 +1,4 @@
-// SillyTavern 前端扩展 v1.1.13：实时展示 AGY 官方 5h/周剩余额度、上一轮缓存命中率、自动动态拉取最新模型与保缓存开关
+// SillyTavern 前端扩展 v1.1.14-p0.1：实时展示 AGY 官方 5h/周剩余额度、上一轮缓存命中率、自动动态拉取最新模型与保缓存开关
 (() => {
   const EXT_KEY = 'agy_acp_ui';
   const API_BASE = '/api/plugins/agy-acp';
@@ -10,6 +10,7 @@
   };
 
   let lastStatus = null;
+  let initialStatus;
   let lastQuota = null;
   let isFetchingQuota = false;
   let isFetchingModels = false;
@@ -249,7 +250,7 @@
         const running = Boolean(lastStatus.running);
         const tierName = lastStatus?.tier?.name || lastQuota?.tier?.name || '';
         statusBadgeEl.innerHTML =
-          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.13')}` : '未运行'}</span>` +
+          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.14-p0.1')}` : '未运行'}</span>` +
           (tierName ? `<span class="agy-acp-badge tier">${escapeHtml(tierName)}</span>` : '');
       }
     }
@@ -668,19 +669,19 @@
             </label>
             <label class="checkbox_label" for="agy-acp-rewind-rebuild">
               <input id="agy-acp-rewind-rebuild" type="checkbox" checked />
-              <span>删楼 / 撤回改词时自动重置会话记忆（防记住已删剧情，正常续聊不破缓存）</span>
+              <span>删楼或回退时重建会话（旧客户端始终核对历史）</span>
             </label>
             <label class="checkbox_label" for="agy-acp-keep-reroll-cache">
               <input id="agy-acp-keep-reroll-cache" type="checkbox" />
-              <span>纯点重 Roll 时保留会话省额度（自动加作废草稿防串戏指令，Pro 号推荐开启）</span>
+              <span>重抽时保留会话（仅当消息和系统设定完全相同）</span>
             </label>
             <label class="checkbox_label" for="agy-acp-auto-rebuild">
               <input id="agy-acp-auto-rebuild" type="checkbox" />
-              <span>连更早历史楼层的字词微变也强制重建（深度注入/自动隐藏插件请勿勾选）</span>
+              <span>严格核对可见的用户和助手历史，文字有变时重建会话</span>
             </label>
             <label class="checkbox_label" for="agy-acp-inline-errors">
               <input id="agy-acp-inline-errors" type="checkbox" checked />
-              <span>报错或工具拦截时在楼层内显示说明（防静默空回）</span>
+              <span>在错误提示中附加中文排查建议（错误不会写入正文或工具参数）</span>
             </label>
             <label class="checkbox_label" for="agy-acp-include-thoughts">
               <input id="agy-acp-include-thoughts" type="checkbox" />
@@ -789,6 +790,56 @@
     });
   }
 
+  // Match only this running local bridge, including the previously documented full URL.
+  function isBridgeUrl(value, configured) {
+    try {
+      const target = new URL(value);
+      const bridge = new URL(configured);
+      const local = url => url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
+      const base = bridge.pathname.replace(/\/+$/, '');
+      const path = target.pathname.replace(/\/+$/, '');
+      return local(bridge) && local(target) && bridge.port === target.port &&
+        !target.username && !target.password && !target.search && !target.hash &&
+        (path === base || path === base + '/chat/completions');
+    } catch {
+      return false;
+    }
+  }
+
+  async function attachChatScope(data) {
+    if (data?.chat_completion_source !== 'custom') return;
+    // Capture the sending chat before any asynchronous status lookup.
+    const ctx = getCtx();
+    const { sha256, yaml } = window.SillyTavern?.libs || {};
+    if (!ctx || typeof sha256 !== 'function' || !yaml?.parse) return;
+    const group = ctx.groupId != null && ctx.groupId !== '';
+    const owner = group ? ctx.groupId : ctx.characters?.[ctx.characterId]?.avatar ?? ctx.characterId;
+    const integrity = ctx.chatMetadata?.integrity || '';
+    const chatId = ctx.chatId || ctx.getCurrentChatId?.() || '';
+    if (owner == null || (!integrity && !chatId)) return;
+    if (!lastStatus) await initialStatus;
+    if (!lastStatus?.running || !isBridgeUrl(data.custom_url, lastStatus.bridgeUrl)) return;
+    // Include the filename as well: imported copies may share an integrity slug.
+    const purpose = ['quiet', 'impersonate'].includes(data.type) ? data.type : 'chat';
+    const scope = sha256(JSON.stringify(['agy-v1', group ? 'group' : 'character', owner, integrity, chatId, purpose]));
+
+    try {
+      // Match SillyTavern's mergeObjectWithYaml. Only edit this outgoing request.
+      const parsed = data.custom_include_headers ? yaml.parse(data.custom_include_headers) : {};
+      const headers = Object.create(null);
+      for (const item of Array.isArray(parsed) ? parsed : [parsed]) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        for (const [name, value] of Object.entries(item)) {
+          if (name.toLowerCase() !== 'x-agy-scope') headers[name] = value;
+        }
+      }
+      headers['X-Agy-Scope'] = scope;
+      data.custom_include_headers = JSON.stringify(headers);
+    } catch {
+      notify('warning', '自定义请求头无法解析，已保留原配置。本次将按消息历史核对会话。');
+    }
+  }
+
   function bindEvents() {
     const ctx = getCtx();
     const es = ctx?.eventSource;
@@ -804,6 +855,9 @@
       }
     };
 
+    if (types.CHAT_COMPLETION_SETTINGS_READY) {
+      es.on(types.CHAT_COMPLETION_SETTINGS_READY, attachChatScope);
+    }
     if (types.GENERATION_ENDED) {
       es.on(types.GENERATION_ENDED, onGenDone);
     }
@@ -817,8 +871,9 @@
   function init() {
     mountSettingsDrawer();
     mountChatBar();
+    initialStatus = refreshStatus();
     bindEvents();
-    refreshStatus().then(() => {
+    initialStatus.then(() => {
       if (lastStatus?.running && !lastQuota) {
         refreshQuota(false);
       }
