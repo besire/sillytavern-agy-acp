@@ -66,6 +66,17 @@ export const FALLBACK_MODELS = [
   'claude-sonnet-5-5-high',
 ];
 
+// Empty metadata is not a measurement. Preserve explicit zero values and
+// avoid publishing unknown fields as part of a session's usage report.
+function reportedUsage(value) {
+  if (!value || typeof value !== 'object') return null;
+  const usage = {};
+  for (const field of ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens', 'thoughtTokens', 'totalTokens']) {
+    if (Number.isFinite(value[field]) && value[field] >= 0) usage[field] = value[field];
+  }
+  return Object.keys(usage).length ? usage : null;
+}
+
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 /**
@@ -1008,7 +1019,7 @@ export class AcpClient extends EventEmitter {
         hasAssistantText,
         stopReason: winner?.stopReason || 'unknown',
         finishReason: winner?.stopReason === 'max_tokens' ? 'length' : winner?.stopReason === 'end_turn' ? 'stop' : null,
-        usage: winner?.usage || null,
+        usage: reportedUsage(winner?.usage),
         timedOut: false,
         aborted: winner?.stopReason === 'cancelled',
         permissionDeniedCount,

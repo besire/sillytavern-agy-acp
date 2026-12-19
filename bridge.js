@@ -417,7 +417,7 @@ export function createBridgeServer({
 
   const handleDashboardRoute = dashboardOptions
     ? createDashboardHandler({
-        version: dashboardOptions.version || '1.1.14-p0.1',
+        version: dashboardOptions.version || '1.1.14-p1.1',
         host,
         port,
         sessionPool,
@@ -541,6 +541,32 @@ export function createBridgeServer({
   };
 }
 
+const UNFORWARDED_PARAMETERS = [
+  'temperature', 'top_p', 'top_k', 'max_tokens', 'max_completion_tokens', 'stop',
+  'presence_penalty', 'frequency_penalty', 'seed', 'logit_bias',
+];
+
+function hasImage(message) {
+  return Array.isArray(message?.content) &&
+    message.content.some(part => ['image_url', 'image', 'input_image'].includes(part?.type));
+}
+
+// Record only parameter names, never prompt text, image URLs or values.
+function describeInputLimits(body, pool) {
+  const ignored = UNFORWARDED_PARAMETERS.filter(key => body[key] != null);
+  if (ignored.length) pool.addWarning?.('parameters_ignored', `以下参数不会传给 ACP。\n${ignored.join('、')}`);
+  if (Number(body.n) > 1) pool.addWarning?.('single_candidate', '请求了多个候选，当前桥只返回一个候选。');
+  if (body.messages.some(hasImage)) {
+    pool.addWarning?.('images_ignored', '当前桥只发送文本。请求中的图片已忽略，模型无法看到图片。');
+    const lastUser = body.messages.findLast(message => message?.role === 'user');
+    if (hasImage(lastUser) && !lastUser.content.some(part => {
+      const text = typeof part === 'string' ? part : part?.type === 'text' ? part.text : '';
+      return typeof text === 'string' && text.trim();
+    })) return '当前桥无法读取图片。请在最新的用户消息中加入文字说明。';
+  }
+  return null;
+}
+
 async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions, log }) {
   let body;
   try {
@@ -568,6 +594,12 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
     wrapper = detectOutputToolWrapper(body, aliases);
   } catch (err) {
     sendJson(res, 400, { error: { type: 'invalid_request_error', code: err.code, message: err.message } });
+    return;
+  }
+
+  const inputError = describeInputLimits(body, sessionPool);
+  if (inputError) {
+    sendJson(res, 400, { error: { type: 'invalid_request_error', code: 'image_text_required', message: inputError } });
     return;
   }
 
@@ -657,16 +689,16 @@ async function handleChatCompletions(req, res, { sessionPool, getRuntimeOptions,
       chunk({}, finishReason);
       return;
     }
-    const input = result.usage?.inputTokens ?? 0;
-    const output = result.usage?.outputTokens ?? 0;
+    const input = result.usage?.inputTokens ?? null;
+    const output = result.usage?.outputTokens ?? null;
     sendJson(res, 200, {
       ...completion,
       choices: [{ index: 0, message, finish_reason: finishReason }],
-      usage: {
+      usage: result.usage ? {
         prompt_tokens: input,
         completion_tokens: output,
-        total_tokens: result.usage?.totalTokens ?? input + output,
-      },
+        total_tokens: result.usage.totalTokens ?? null,
+      } : null,
     });
   } catch (err) {
     if (disconnected()) return;

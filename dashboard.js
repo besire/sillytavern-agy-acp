@@ -152,7 +152,10 @@ function buildDashboardHtml(version, host, port) {
     .stats-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .stat-box { background: var(--chip); border-radius: 10px; padding: 10px; }
     .stat-label { color: var(--muted); font-size: 12px; }
-    .stat-val { font-size: 18px; font-weight: 700; margin-top: 2px; }
+    .stat-val { font-size: 18px; font-weight: 700; margin-top: 2px; overflow-wrap: anywhere; }
+    .turn-info { margin-top: 8px; line-height: 1.6; overflow-wrap: anywhere; }
+    .turn-info summary { cursor: pointer; }
+    #val-layout { white-space: pre-line; max-height: 12em; overflow: auto; }
     .quota-group { margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--card-border); }
     .quota-group:last-child { margin-bottom: 0; padding-bottom: 0; border-bottom: none; }
     .bucket-row { margin-top: 7px; }
@@ -267,6 +270,7 @@ function buildDashboardHtml(version, host, port) {
         <span>缓存命中率与会话状态</span>
         <button class="btn danger" id="btn-reset-all">重置全部会话</button>
       </div>
+      <div class="muted" style="margin-bottom:10px;">仅传文本，忽略图片，只返回一个候选。temperature、top_p、max_tokens、stop 等参数不会传给 ACP。</div>
       <div class="stats-grid">
         <div class="stat-box">
           <div class="stat-label">最近一轮缓存命中率</div>
@@ -277,7 +281,15 @@ function buildDashboardHtml(version, host, port) {
           <div class="stat-val" id="val-sessions">0</div>
         </div>
         <div class="stat-box">
-          <div class="stat-label">累计缓存省下 Token</div>
+          <div class="stat-label">请求 / 完成 / 有用量</div>
+          <div class="stat-val" id="val-counts">0 / 0 / 0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">复用 / 重建</div>
+          <div class="stat-val" id="val-reuse">0 / 0</div>
+        </div>
+        <div class="stat-box">
+          <div class="stat-label">累计缓存读取 Token</div>
           <div class="stat-val" id="val-cached-tok">0</div>
         </div>
         <div class="stat-box">
@@ -285,6 +297,12 @@ function buildDashboardHtml(version, host, port) {
           <div class="stat-val" id="val-io-tok" style="font-size:14px;">0 / 0</div>
         </div>
       </div>
+      <div id="val-turn" class="muted turn-info"></div>
+      <details class="muted turn-info">
+        <summary>查看最近会话建立时的消息顺序</summary>
+        <div id="val-layout"></div>
+        <div>数字对应原消息位置。系统指令会排在历史对话之前，当前输入单独发送。</div>
+      </details>
       <div id="sessions-list" style="margin-top:10px;"></div>
     </div>
 
@@ -314,7 +332,10 @@ function buildDashboardHtml(version, host, port) {
         <label><input type="checkbox" id="cfg-reroll-cache" /> 消息和系统设定完全相同时，重抽保留会话</label>
       </div>
       <div class="field">
-        <label><input type="checkbox" id="cfg-wb-delta" checked /> 动态世界书与数据库表格按行增量同步</label>
+        <label><input type="checkbox" id="cfg-wb-delta" checked /> 续聊时同步世界书、表格与其他系统设定</label>
+      </div>
+      <div class="field">
+        <label><input type="checkbox" id="cfg-wb-strict" checked /> 严格同步设定（默认）。替换、移除或重排时重建，连续超长更新分批发送。取消勾选使用旧版去重，可能遗漏撤回或恢复。</label>
       </div>
       <div class="field">
         <label><input type="checkbox" id="cfg-thoughts" /> 输出思维链 &lt;think&gt; 标签</label>
@@ -400,12 +421,27 @@ function buildDashboardHtml(version, host, port) {
         }
 
         const last = pool.lastTurnMetrics;
-        document.getElementById('val-cache').textContent = last ? last.cacheHitPercent + '%' : '待首轮后统计';
-        document.getElementById('val-sessions').textContent = String(pool.activeSessions ?? 0);
+        const prior = pool.lastUsageMetrics;
         const tot = pool.totals || {};
-        document.getElementById('val-cached-tok').textContent = Number(tot.cachedReadTokens || 0).toLocaleString();
-        document.getElementById('val-io-tok').textContent =
-          Number(tot.inputTokens || 0).toLocaleString() + ' / ' + Number(tot.outputTokens || 0).toLocaleString();
+        const cumulative = key => (tot.reportedFields?.[key] ?? (!tot.reportedFields && tot.usageTurns))
+          ? Number(tot[key]).toLocaleString() : '未提供';
+        document.getElementById('val-cache').textContent = !last ? '等待首轮'
+          : last.cacheHitPercent == null ? '未提供' : last.cacheHitPercent + '%';
+        document.getElementById('val-sessions').textContent = String(pool.activeSessions ?? 0);
+        document.getElementById('val-counts').textContent = [tot.requests, tot.turns, tot.usageTurns].map(n => n ?? 0).join(' / ');
+        document.getElementById('val-reuse').textContent = [tot.reusedTurns || 0, tot.rebuiltTurns || 0].join(' / ');
+        document.getElementById('val-cached-tok').textContent = cumulative('cachedReadTokens');
+        document.getElementById('val-io-tok').textContent = cumulative('inputTokens') + ' / ' + cumulative('outputTokens');
+        document.getElementById('val-turn').textContent = !last ? '' :
+          (!last.hasUsage && prior ? '最近有用量的是第 ' + prior.turn + ' 轮。' : '') +
+          '第 ' + last.turn + ' 轮建会话发送 ' + last.systemCharsSent + ' 字符，提问 ' + last.promptCharsSent +
+          ' 字符，内含设定增量 ' + last.deltaChars + ' 字符，待补 ' + last.deferredChars + ' 字符。';
+        const layout = last?.layout;
+        document.getElementById('val-layout').textContent = layout ? [
+          '原始顺序  ' + layout.input.join(' → '),
+          '建会话  ' + (layout.system.join(' → ') || '无'),
+          '首次提问  ' + (layout.prompt.join(' → ') || '无'),
+        ].join('\\n') : '等待首次生成';
 
         const warns = pool.warnings || [];
         const errs = pool.recentErrors || [];
@@ -430,6 +466,7 @@ function buildDashboardHtml(version, host, port) {
               (s) =>
                 '<div class="session-item">' +
                 '<div><strong>' + esc(s.model || s.modelFamily || 'default') + '</strong> · 轮次 ' + esc(s.turnCount) +
+                (s.deferredChars > 0 ? ' · 设定待补 ' + esc(s.deferredChars) + ' 字符' : '') +
                 (s.busy ? ' · <span style="color:#4da3ff">生成中</span>' : '') +
                 '<div class="muted">会话 ' + esc(String(s.chatKey).slice(0, 10)) + '</div></div>' +
                 '<button class="btn danger" data-kill="' + esc(s.laneKey || s.chatKey) + '">关闭</button></div>',
@@ -455,7 +492,12 @@ function buildDashboardHtml(version, host, port) {
           formLoadedOnce = true;
           document.getElementById('cfg-rewind').checked = cfg.autoRebuildOnRewind !== false;
           document.getElementById('cfg-reroll-cache').checked = Boolean(cfg.keepCacheOnReroll);
-          document.getElementById('cfg-wb-delta').checked = cfg.injectWorldbookDelta !== false;
+          const sync = document.getElementById('cfg-wb-delta');
+          const strict = document.getElementById('cfg-wb-strict');
+          sync.checked = cfg.injectWorldbookDelta !== false;
+          strict.checked = cfg.worldbookMode === 'strict';
+          strict.disabled = !sync.checked;
+          sync.onchange = () => { strict.disabled = !sync.checked; };
           document.getElementById('cfg-thoughts').checked = Boolean(cfg.includeThoughts);
           document.getElementById('cfg-inline-err').checked = cfg.inlineErrors !== false;
           document.getElementById('cfg-timeout').value = String(cfg.turnTimeoutSeconds || 300);
@@ -485,19 +527,20 @@ function buildDashboardHtml(version, host, port) {
           .map((g) => {
             const bucketsHtml = (g.buckets || [])
               .map((b) => {
-                const pct = b.remainingPercent === null ? 100 : b.remainingPercent;
+                const pct = Number.isFinite(b.remainingPercent) ? Math.max(0, Math.min(100, b.remainingPercent)) : null;
                 const cls = pct <= 15 ? 'low' : pct <= 40 ? 'mid' : '';
                 const label = b.name || b.window || '配额';
                 const cd = fmtCountdown(b.resetTime);
                 return (
                   '<div class="bucket-row">' +
                   '<div class="bucket-head"><span>' + esc(label) + (cd ? ' · <span class="muted">' + esc(cd) + '</span>' : '') +
-                  '</span><strong>' + (b.remainingPercent === null ? '--' : pct + '%') + '</strong></div>' +
-                  '<div class="bar-bg"><div class="bar-fill ' + cls + '" style="width:' + Math.max(2, pct) + '%"></div></div></div>'
+                  '</span><strong>' + (pct == null ? '未提供' : pct + '%') + '</strong></div>' +
+                  (pct == null ? '' : '<div class="bar-bg"><div class="bar-fill ' + cls + '" style="width:' + pct + '%"></div></div>') +
+                  '</div>'
                 );
               })
               .join('');
-            return '<div class="quota-group"><div><strong>' + esc(g.name) + '</strong></div>' + bucketsHtml + '</div>';
+            return '<div class="quota-group"><div><strong>' + esc(g.name) + '</strong></div>' + (bucketsHtml || '<div class="muted">官方未提供剩余百分比</div>') + '</div>';
           })
           .join('');
       } catch (e) {
@@ -564,6 +607,7 @@ function buildDashboardHtml(version, host, port) {
         autoRebuildOnRewind: document.getElementById('cfg-rewind').checked,
         keepCacheOnReroll: document.getElementById('cfg-reroll-cache').checked,
         injectWorldbookDelta: document.getElementById('cfg-wb-delta').checked,
+        worldbookMode: document.getElementById('cfg-wb-strict').checked ? 'strict' : 'legacy',
         includeThoughts: document.getElementById('cfg-thoughts').checked,
         inlineErrors: document.getElementById('cfg-inline-err').checked,
         turnTimeoutSeconds: Number(document.getElementById('cfg-timeout').value || 300),

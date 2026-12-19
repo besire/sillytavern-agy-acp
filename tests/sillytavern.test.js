@@ -25,7 +25,7 @@ test('SillyTavern Custom backend and extension event', { skip: !stRoot && 'Set A
   const app = express();
   let fixtureRequest;
   app.use((req, res, next) => {
-    if (!fixtureRequest || req.method !== 'POST' || req.url !== '/generate') return res.sendStatus(404);
+    if (!fixtureRequest || req.method !== 'POST' || !['/generate', '/status'].includes(req.url)) return res.sendStatus(404);
     req.user = { directories: { root: f.root } };
     req.body = structuredClone(fixtureRequest);
     next();
@@ -38,10 +38,10 @@ test('SillyTavern Custom backend and extension event', { skip: !stRoot && 'Set A
     server.close();
   });
   const request = params => ({ chat_completion_source: 'custom', custom_url: url, model, messages: base, stream: false, ...params });
-  const generate = async params => {
+  const generate = async (params, route = '/generate') => {
     fixtureRequest = request(params);
     try {
-      return await post('http://127.0.0.1:' + server.address().port + '/generate', {});
+      return await post('http://127.0.0.1:' + server.address().port + route, {});
     } finally {
       fixtureRequest = null;
     }
@@ -59,8 +59,9 @@ test('SillyTavern Custom backend and extension event', { skip: !stRoot && 'Set A
     SillyTavern: { getContext: () => context, libs: { yaml: require('yaml'), sha256: require('js-sha256').sha256 } },
   };
   const status = { running: true, bridgeUrl: url, quota: {} };
+  const diagnostics = { textContent: '' };
   vm.runInNewContext(fs.readFileSync(new URL('../ui/index.js', import.meta.url), 'utf8'), {
-    window, URL, document: { getElementById: () => null },
+    window, URL, document: { getElementById: id => id === 'agy-acp-worldbook-entries' ? diagnostics : null },
     fetch: async () => ({ ok: true, json: async () => status }),
   });
   const prepare = async params => {
@@ -110,6 +111,47 @@ test('SillyTavern Custom backend and extension event', { skip: !stRoot && 'Set A
       const untouched = await prepare({ ...patch, custom_include_headers: 'X-Existing: kept' });
       assert.equal(untouched.custom_include_headers, 'X-Existing: kept');
     }
+  });
+
+  await t.test('W05: world/uid pairs stay local, transformed entries and absent events never override the final request', async () => {
+    const messages = [{ role: 'system', content: '站台关闭' }, ...base];
+    await eventSource.emit(eventTypes.GENERATION_STARTED, 'normal', {}, false);
+    const entry = { world: 'Book-A', uid: 0, content: '站台关闭' };
+    await eventSource.emit(eventTypes.WORLD_INFO_ACTIVATED, [entry, entry, { ...entry, world: 'Book-B', content: '{{time}}' }]);
+    const data = await prepare({ messages });
+    assert.match(diagnostics.textContent, /2 个条目标识.*1 个原文/);
+    assert.doesNotMatch(diagnostics.textContent, /Book-|站台|time/);
+    assert.deepEqual(data.messages, messages);
+    assert.deepEqual(Object.keys(headers(data)), ['X-Agy-Scope']);
+    await eventSource.emit(eventTypes.GENERATION_STARTED, 'normal', {}, false);
+    const next = await prepare({ messages });
+    assert.match(diagnostics.textContent, /未收到/);
+    assert.deepEqual(next, data);
+    await eventSource.emit(eventTypes.CHAT_CHANGED, 'elsewhere');
+    assert.equal(diagnostics.textContent, '');
+  });
+
+  await t.test('S01: Custom status and generation work with the recommended base and the old full URL', async () => {
+    for (const suffix of ['', '/chat/completions']) {
+      const args = { custom_url: url + suffix };
+      const models = await generate(args, '/status');
+      assert.deepEqual(models.json.data.map(item => item.id), [model]);
+      const reply = await generate(args);
+      assert.ok(reply.content);
+    }
+  });
+
+  await t.test('B03 / Q01: Custom forwards limits to the bridge and preserves absent usage', async () => {
+    f.pool.clearWarnings();
+    const input = [u([{ type: 'text', text: '[no-usage]' },
+      { type: 'image_url', image_url: { url: 'https://example.invalid/synthetic.png' } }])];
+    const reply = await generate({ messages: input, temperature: 0, top_p: 0.32, max_tokens: 17, n: 2, stop: ['<END>'] });
+    assert.ok(reply.content && reply.json.usage == null);
+    assert.equal(reply.json.choices.length, 1);
+    assert.deepEqual(f.prompts().at(-1).parts, ['text']);
+    assert.equal(f.prompts().at(-1).text, '[no-usage]');
+    const warnings = f.pool.getStats().warnings.map(w => w.code);
+    for (const code of ['parameters_ignored', 'images_ignored', 'single_candidate']) assert.ok(warnings.includes(code), code);
   });
 
   await t.test('S03: distinguish a 200 error envelope from a successful assistant message', async () => {

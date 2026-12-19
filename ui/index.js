@@ -1,4 +1,4 @@
-// SillyTavern 前端扩展 v1.1.14-p0.1：实时展示 AGY 官方 5h/周剩余额度、上一轮缓存命中率、自动动态拉取最新模型与保缓存开关
+// SillyTavern 前端扩展 v1.1.14-p1.1：实时展示 AGY 官方 5h/周剩余额度、上一轮缓存命中率、自动动态拉取最新模型与保缓存开关
 (() => {
   const EXT_KEY = 'agy_acp_ui';
   const API_BASE = '/api/plugins/agy-acp';
@@ -57,7 +57,8 @@
   }
 
   function formatNumber(n) {
-    const num = Number(n || 0);
+    if (n == null) return '未提供';
+    const num = Number(n);
     if (!Number.isFinite(num)) return '0';
     if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
     if (num >= 10_000) return `${(num / 1000).toFixed(1)}k`;
@@ -65,7 +66,7 @@
   }
 
   function formatResetCountdown(isoStr) {
-    if (!isoStr) return '满额待触发';
+    if (!isoStr) return '重置时间未提供';
     const targetMs = Date.parse(isoStr);
     if (!Number.isFinite(targetMs)) return '未知';
     const diffSec = Math.floor((targetMs - Date.now()) / 1000);
@@ -86,7 +87,7 @@
   }
 
   function formatPct(pct) {
-    if (pct === null || pct === undefined || !Number.isFinite(pct)) return '--';
+    if (!Number.isFinite(pct)) return '未提供';
     return pct === 100 ? '100%' : `${pct.toFixed(1)}%`;
   }
 
@@ -156,7 +157,7 @@
     const tierName = lastStatus?.tier?.name || lastQuota?.tier?.name || '';
     const groups = lastQuota?.groups || lastStatus?.quota?.groups || [];
     const gemini = findGroupSummary(groups, 'gemini');
-    const claude = findGroupSummary(groups, 'claude');
+    const other = findGroupSummary(groups, 'claude') || findGroupSummary(groups, 'third-party');
     const lastTurn = lastStatus?.pool?.lastTurnMetrics;
     const warnCount = Array.isArray(lastStatus?.pool?.warnings) ? lastStatus.pool.warnings.length : 0;
 
@@ -165,34 +166,27 @@
       metricsHtml = '<span class="agy-acp-muted">正在连接服务端插件...</span>';
     } else if (!running) {
       metricsHtml = `<span class="agy-acp-pct-low">未启动（${escapeHtml(lastStatus.reason || '离线')}）</span>`;
-    } else if (!gemini && !claude) {
-      metricsHtml = isFetchingQuota
-        ? '<span class="agy-acp-muted">正在拉取官方额度...</span>'
-        : '<span class="agy-acp-muted">点击右侧刷新查看额度</span>';
     } else {
       const parts = [];
-      if (gemini) {
-        const p5 = gemini.b5h?.remainingPercent;
-        const pw = gemini.bWk?.remainingPercent;
-        const tip = `Gemini 5h: ${formatResetCountdown(gemini.b5h?.resetTime)} | 周: ${formatResetCountdown(gemini.bWk?.resetTime)}`;
-        parts.push(
-          `<span class="agy-acp-pill-metric" title="${escapeHtml(tip)}">Gemini ` +
-            `5h <span class="agy-acp-pct-${pctClass(p5)}">${formatPct(p5)}</span>` +
-            ` · 周 <span class="agy-acp-pct-${pctClass(pw)}">${formatPct(pw)}</span></span>`,
-        );
+      for (const group of [gemini, other]) {
+        if (!group) continue;
+        const name = group === gemini ? 'Gemini' : /claude/i.test(group.name) ? 'Claude' : '第三方';
+        const windows = [['5h', group.b5h], ['周', group.bWk]].filter(([, bucket]) => bucket);
+        if (!windows.length) continue;
+        const values = windows.map(([label, bucket]) => {
+          const pct = bucket.remainingPercent;
+          return `${label} <span title="${escapeHtml(formatResetCountdown(bucket.resetTime))}" class="agy-acp-pct-${pctClass(pct)}">${formatPct(pct)}</span>`;
+        });
+        parts.push(`<span class="agy-acp-pill-metric">${name} ${values.join(' · ')}</span>`);
       }
-      if (claude) {
-        const p5 = claude.b5h?.remainingPercent;
-        const pw = claude.bWk?.remainingPercent;
-        const tip = `Claude 5h: ${formatResetCountdown(claude.b5h?.resetTime)} | 周: ${formatResetCountdown(claude.bWk?.resetTime)}`;
-        parts.push(
-          `<span class="agy-acp-pill-metric" title="${escapeHtml(tip)}">Claude ` +
-            `5h <span class="agy-acp-pct-${pctClass(p5)}">${formatPct(p5)}</span>` +
-            ` · 周 <span class="agy-acp-pct-${pctClass(pw)}">${formatPct(pw)}</span></span>`,
-        );
+      if (!parts.length) {
+        const hint = isFetchingQuota ? '正在拉取官方额度…' : groups.length ? '剩余额度未提供' : '点击右侧刷新查看额度';
+        parts.push(`<span class="agy-acp-muted">${hint}</span>`);
       }
-      if (lastTurn) {
-        const hitPct = Number(lastTurn.cacheHitPercent || 0);
+      if (lastTurn && lastTurn.cacheHitPercent == null) {
+        parts.push('<span class="agy-acp-pill-metric">缓存 未提供</span>');
+      } else if (lastTurn) {
+        const hitPct = Number(lastTurn.cacheHitPercent);
         const hitTip = `上一轮输入: ${formatNumber(lastTurn.inputTokens)} | 缓存命中: ${formatNumber(lastTurn.cachedReadTokens)} | 输出: ${formatNumber(lastTurn.outputTokens)}（思考 ${formatNumber(lastTurn.thoughtTokens)}）`;
         parts.push(
           `<span class="agy-acp-pill-metric" title="${escapeHtml(hitTip)}">缓存 <span class="agy-acp-pct-${pctClass(hitPct)}">${hitPct}%</span></span>`,
@@ -206,7 +200,7 @@
       : '';
     const warnHtml =
       warnCount > 0
-        ? `<span class="agy-acp-badge off" title="存在 ${warnCount} 条耗额优化提示，请打开扩展栏 AGY ACP 面板查看">提示 ${warnCount}</span>`
+        ? `<span class="agy-acp-badge off" title="存在 ${warnCount} 条桥接提示，请打开扩展栏 AGY ACP 面板查看">提示 ${warnCount}</span>`
         : '';
 
     bar.innerHTML = `
@@ -250,7 +244,7 @@
         const running = Boolean(lastStatus.running);
         const tierName = lastStatus?.tier?.name || lastQuota?.tier?.name || '';
         statusBadgeEl.innerHTML =
-          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.14-p0.1')}` : '未运行'}</span>` +
+          `<span class="agy-acp-badge ${running ? 'ok' : 'off'}">${running ? `在线 v${escapeHtml(lastStatus.version || '1.1.14-p1.1')}` : '未运行'}</span>` +
           (tierName ? `<span class="agy-acp-badge tier">${escapeHtml(tierName)}</span>` : '');
       }
     }
@@ -263,7 +257,7 @@
         warnBox.innerHTML = `
           <div class="agy-acp-warn-box">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-              <strong>省额度 / 缓存诊断提示</strong>
+              <strong>桥接与用量提示</strong>
               <button type="button" class="agy-acp-btn" id="agy-acp-btn-clear-warn" style="padding:2px 6px;font-size:11px;">知道了</button>
             </div>
             ${warnings.map((w) => `<div class="agy-acp-warn-item">· ${escapeHtml(w.message)}</div>`).join('')}
@@ -304,7 +298,7 @@
                 const pct = b.remainingPercent;
                 const cls = pctClass(pct);
                 const resetTxt = formatResetCountdown(b.resetTime);
-                const width = pct === null ? 0 : Math.max(0, Math.min(100, pct));
+                const width = Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : null;
                 return `
                   <div class="agy-acp-bucket" title="${escapeHtml(b.description || '')}">
                     <div class="agy-acp-bucket-row">
@@ -314,9 +308,9 @@
                         <span class="agy-acp-muted"> · ${escapeHtml(resetTxt)}</span>
                       </span>
                     </div>
-                    <div class="agy-acp-bar-track">
+                    ${width == null ? '' : `<div class="agy-acp-bar-track">
                       <div class="agy-acp-bar-fill ${cls}" style="width:${width}%"></div>
-                    </div>
+                    </div>`}
                   </div>
                 `;
               })
@@ -327,7 +321,7 @@
                 <div class="agy-acp-group-name">
                   <span>${escapeHtml(g.name)}</span>
                 </div>
-                ${bucketsHtml}
+                ${bucketsHtml || '<span class="agy-acp-muted">官方未提供剩余百分比</span>'}
               </div>
             `;
           })
@@ -336,30 +330,43 @@
     }
 
     const pool = lastStatus?.pool;
-    const totals = pool?.totals || { turns: 0, reusedTurns: 0, inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, thoughtTokens: 0 };
+    const totals = pool?.totals || {};
     const lastTurn = pool?.lastTurnMetrics;
     if (statsBox) {
-      const denom = (totals.inputTokens || 0) + (totals.cachedReadTokens || 0);
-      const cacheRate = denom > 0 ? `${Math.round((totals.cachedReadTokens / denom) * 100)}%` : '0%';
-      const lastHitTxt = lastTurn ? `${lastTurn.cacheHitPercent}% (${lastTurn.reused ? '复用' : '首轮'})` : '--';
-      statsBox.innerHTML = `
-        <div class="agy-acp-stat-card">
-          <div class="agy-acp-stat-label">活跃会话 / 复用轮数</div>
-          <div class="agy-acp-stat-val">${pool ? pool.activeSessions : 0} 个 · ${totals.reusedTurns || 0}/${totals.turns || 0} 轮</div>
-        </div>
-        <div class="agy-acp-stat-card">
-          <div class="agy-acp-stat-label">上一轮缓存命中率</div>
-          <div class="agy-acp-stat-val">${escapeHtml(lastHitTxt)}</div>
-        </div>
-        <div class="agy-acp-stat-card">
-          <div class="agy-acp-stat-label">累计缓存读取 (cachedRead)</div>
-          <div class="agy-acp-stat-val">${formatNumber(totals.cachedReadTokens)} (${cacheRate})</div>
-        </div>
-        <div class="agy-acp-stat-card">
-          <div class="agy-acp-stat-label">累计输出 / 思考 Token</div>
-          <div class="agy-acp-stat-val">${formatNumber(totals.outputTokens)} / ${formatNumber(totals.thoughtTokens)}</div>
-        </div>
-      `;
+      const prior = pool?.lastUsageMetrics;
+      const hit = lastTurn?.cacheHitPercent;
+      const current = !lastTurn ? '等待首轮' : hit == null ? '未提供' : hit + '%';
+      const cumulative = key => (totals.reportedFields?.[key] ?? (!totals.reportedFields && totals.usageTurns))
+        ? formatNumber(totals[key]) : '未提供';
+      const stats = [
+        ['请求 / 完成 / 有用量', [totals.requests, totals.turns, totals.usageTurns].map(n => n ?? 0).join(' / ')],
+        [lastTurn ? `第 ${lastTurn.turn} 轮缓存命中率` : '最近一轮缓存命中率', current],
+        ['复用 / 重建', `${totals.reusedTurns || 0} / ${totals.rebuiltTurns || 0}`],
+        ['累计输入 / 缓存读取 Token', `${cumulative('inputTokens')} / ${cumulative('cachedReadTokens')}`],
+        ['累计输出 / 思考 Token', `${cumulative('outputTokens')} / ${cumulative('thoughtTokens')}`],
+        ['本轮建会话 / 提问字符', lastTurn ? `${formatNumber(lastTurn.systemCharsSent)} / ${formatNumber(lastTurn.promptCharsSent)}` : '等待首轮'],
+      ];
+      statsBox.innerHTML = stats.map(([label, value]) =>
+        `<div class="agy-acp-stat-card"><div class="agy-acp-stat-label">${escapeHtml(label)}</div>` +
+        `<div class="agy-acp-stat-val">${escapeHtml(value)}</div></div>`).join('');
+      const detail = document.getElementById('agy-acp-turn-detail');
+      if (detail) {
+        const lines = [];
+        if (lastTurn) {
+          if (!lastTurn.hasUsage && prior) lines.push(`最近有用量的是第 ${prior.turn} 轮。`);
+          lines.push(`第 ${lastTurn.turn} 轮${lastTurn.reused ? '复用' : lastTurn.rebuilt ? '重建' : '新建'}会话，提问含设定增量 ${lastTurn.deltaChars ?? 0} 字符，待补 ${lastTurn.deferredChars ?? 0} 字符。`);
+        }
+        detail.textContent = lines.join(' ');
+      }
+      const layoutBox = document.getElementById('agy-acp-turn-layout');
+      const layout = lastTurn?.layout;
+      if (layoutBox) {
+        layoutBox.textContent = layout ? [
+          '酒馆顺序  ' + layout.input.join(' → '),
+          '建会话  ' + (layout.system.join(' → ') || '无'),
+          '首次提问  ' + (layout.prompt.join(' → ') || '无'),
+        ].join('\n') : '等待首次生成';
+      }
     }
 
     if (sessionsBox) {
@@ -377,6 +384,7 @@
               <div class="agy-acp-session-item">
                 <div class="agy-acp-session-info">
                   <div><strong>${escapeHtml(s.model || 'default')}</strong> · ${s.turnCount} 轮 ${s.busy ? '（生成中）' : ''}</div>
+                  ${s.deferredChars > 0 ? `<div class="agy-acp-muted">设定待补 ${formatNumber(s.deferredChars)} 字符</div>` : ''}
                   <div class="agy-acp-session-id">key: ${escapeHtml(s.chatKey)} · 上下文: ${ctxTxt}</div>
                 </div>
                 <button type="button" class="agy-acp-btn danger agy-acp-close-one" data-chat-key="${escapeHtml(closeKey)}">关闭</button>
@@ -413,6 +421,11 @@
       if (thoughtsChk) thoughtsChk.checked = Boolean(srvCfg.includeThoughts);
       if (inlineErrChk) inlineErrChk.checked = srvCfg.inlineErrors !== false;
       if (wbDeltaChk) wbDeltaChk.checked = srvCfg.injectWorldbookDelta !== false;
+      const strict = document.getElementById('agy-acp-wb-strict');
+      if (strict) {
+        strict.checked = srvCfg.worldbookMode === 'strict';
+        strict.disabled = srvCfg.injectWorldbookDelta === false || !srvCfg.worldbookMode;
+      }
       if (rewindRebuildChk) rewindRebuildChk.checked = srvCfg.autoRebuildOnRewind !== false;
       if (keepRerollChk) keepRerollChk.checked = Boolean(srvCfg.keepCacheOnReroll);
       if (autoRebuildChk) autoRebuildChk.checked = Boolean(srvCfg.autoRebuildOnEdit);
@@ -529,6 +542,7 @@
       notify('success', '运行期参数已生效（无需重启酒馆）。');
       renderPanel();
     } catch (err) {
+      renderPanel();
       notify('error', `更新配置失败：${err.message}`);
     }
   }
@@ -635,7 +649,15 @@
                 <i class="fa-solid fa-arrows-rotate"></i> 刷新状态
               </button>
             </div>
+            <div class="agy-acp-note">仅传文本，忽略图片，每次返回一个候选。temperature、top_p、max_tokens、stop 等参数不会传给 ACP。</div>
             <div id="agy-acp-stats-box" class="agy-acp-stats-grid"></div>
+            <div id="agy-acp-turn-detail" class="agy-acp-note"></div>
+            <details class="agy-acp-note">
+              <summary>查看最近会话建立时的消息顺序</summary>
+              <div id="agy-acp-turn-layout"></div>
+              <div>数字对应原消息位置。系统指令会排在历史对话之前，当前输入单独发送。</div>
+              <div id="agy-acp-worldbook-entries"></div>
+            </details>
             <div id="agy-acp-sessions-box" class="agy-acp-session-list"></div>
             <div id="agy-acp-models-meta" class="agy-acp-muted" style="margin-top:6px;"></div>
             <div class="agy-acp-btn-row">
@@ -665,7 +687,11 @@
             </label>
             <label class="checkbox_label" for="agy-acp-wb-delta">
               <input id="agy-acp-wb-delta" type="checkbox" checked />
-              <span>增量补充新触发的绿灯世界书段落（自动过滤时间微变与超大块）</span>
+              <span>续聊时同步世界书、表格与其他系统设定</span>
+            </label>
+            <label class="checkbox_label" for="agy-acp-wb-strict">
+              <input id="agy-acp-wb-strict" type="checkbox" checked />
+              <span>严格同步设定（默认）。替换、移除或重排时重建，连续超长更新分批发送。取消勾选使用旧版去重，可能遗漏撤回或恢复。</span>
             </label>
             <label class="checkbox_label" for="agy-acp-rewind-rebuild">
               <input id="agy-acp-rewind-rebuild" type="checkbox" checked />
@@ -752,6 +778,10 @@
       pushServerConfig({ injectWorldbookDelta: Boolean(e.target.checked) });
     });
 
+    document.getElementById('agy-acp-wb-strict')?.addEventListener('change', (e) => {
+      pushServerConfig({ worldbookMode: e.target.checked ? 'strict' : 'legacy' });
+    });
+
     document.getElementById('agy-acp-rewind-rebuild')?.addEventListener('change', (e) => {
       pushServerConfig({ autoRebuildOnRewind: Boolean(e.target.checked) });
     });
@@ -806,6 +836,37 @@
     }
   }
 
+  // The activation event is optional, and precedes regex/macro transformations.
+  // Keep identifiers local to this generation. Only the final request controls synchronization.
+  let activatedEntries = null;
+
+  function noteActivation(entries) {
+    const hash = window.SillyTavern?.libs?.sha256;
+    if (!activatedEntries || !Array.isArray(entries) || typeof hash !== 'function') return;
+    for (const entry of entries) {
+      if (typeof entry?.world !== 'string' || entry.uid == null) continue;
+      const id = hash(JSON.stringify([entry.world, String(entry.uid)]));
+      activatedEntries.set(id, typeof entry.content === 'string' && entry.content ? hash(entry.content) : null);
+    }
+  }
+
+  function renderActivations(messages, hash) {
+    const box = document.getElementById('agy-acp-worldbook-entries');
+    if (!box) return;
+    if (!activatedEntries?.size) {
+      box.textContent = '本次未收到世界书条目标识，同步仍按最终系统消息判断。';
+      return;
+    }
+    const segments = new Set();
+    for (const msg of Array.isArray(messages) ? messages : []) {
+      if (msg?.role !== 'system' || typeof msg.content !== 'string') continue;
+      segments.add(hash(msg.content));
+      for (const part of msg.content.split(/\r?\n\r?\n/)) segments.add(hash(part));
+    }
+    const matched = [...activatedEntries.values()].filter(fp => segments.has(fp)).length;
+    box.textContent = `最近一次本地请求收到 ${activatedEntries.size} 个条目标识，其中 ${matched} 个原文与系统消息或独立段落相同。仅供核对。`;
+  }
+
   async function attachChatScope(data) {
     if (data?.chat_completion_source !== 'custom') return;
     // Capture the sending chat before any asynchronous status lookup.
@@ -819,6 +880,8 @@
     if (owner == null || (!integrity && !chatId)) return;
     if (!lastStatus) await initialStatus;
     if (!lastStatus?.running || !isBridgeUrl(data.custom_url, lastStatus.bridgeUrl)) return;
+    renderActivations(data.messages, sha256);
+    activatedEntries = null;
     // Include the filename as well: imported copies may share an integrity slug.
     const purpose = ['quiet', 'impersonate'].includes(data.type) ? data.type : 'chat';
     const scope = sha256(JSON.stringify(['agy-v1', group ? 'group' : 'character', owner, integrity, chatId, purpose]));
@@ -847,6 +910,7 @@
     if (!es || !types) return;
 
     const onGenDone = () => {
+      activatedEntries = null;
       refreshStatus();
       const cfg = getUiSettings();
       if (cfg.autoRefreshAfterGen && Date.now() - lastAutoRefreshAt > 60_000) {
@@ -855,6 +919,18 @@
       }
     };
 
+    if (types.GENERATION_STARTED) {
+      es.on(types.GENERATION_STARTED, (_type, _options, dryRun) => {
+        activatedEntries = dryRun ? null : new Map();
+      });
+    }
+    if (types.WORLD_INFO_ACTIVATED) es.on(types.WORLD_INFO_ACTIVATED, noteActivation);
+    if (types.GENERATION_STOPPED) es.on(types.GENERATION_STOPPED, () => { activatedEntries = null; });
+    if (types.CHAT_CHANGED) es.on(types.CHAT_CHANGED, () => {
+      activatedEntries = null;
+      const box = document.getElementById('agy-acp-worldbook-entries');
+      if (box) box.textContent = '';
+    });
     if (types.CHAT_COMPLETION_SETTINGS_READY) {
       es.on(types.CHAT_COMPLETION_SETTINGS_READY, attachChatScope);
     }

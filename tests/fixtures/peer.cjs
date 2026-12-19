@@ -42,7 +42,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   }
   if (method === 'session/prompt') {
     const text = params.prompt[0].text;
-    record(method, { model, text });
+    record(method, { model, text, parts: params.prompt.map(part => part.type), keys: Object.keys(params).sort() });
     turn++;
     if (text.includes('[error]')) return fail('fixture: prompt failed');
     if (text.includes('[partial]')) {
@@ -63,6 +63,12 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     const stopReason = text.includes('[length]') ? 'max_tokens'
       : text.includes('[cancel]') ? 'cancelled'
       : text.includes('[refuse]') ? 'refusal' : 'end_turn';
+    if (text.includes('[no-usage]')) return ok({ stopReason });
+    if (text.includes('[blank-usage]')) return ok({ stopReason, usage: {} });
+    if (text.includes('[partial-usage]')) return ok({ stopReason, usage: { outputTokens: 4 } });
+    if (text.includes('[zero-usage]')) return ok({ stopReason, usage: {
+      inputTokens: 1, cachedReadTokens: 0, outputTokens: 0, totalTokens: 1,
+    } });
     const usage = { inputTokens: 13, outputTokens: 9, cachedReadTokens: 4, totalTokens: 26 };
     return ok({ stopReason, usage });
   }

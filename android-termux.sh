@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# sillytavern-agy-acp 安卓 Termux / PRoot Linux 纯本地一键部署与中文控制台脚本 (v1.1.14-p0.1)
+# sillytavern-agy-acp 安卓 Termux / PRoot Linux 纯本地一键部署与中文控制台脚本 (v1.1.14-p1.1)
 # 适用场景：手机端 Tavo / OMate / ChatterUI / Termux SillyTavern 纯本地连接官方 AGY ACP (127.0.0.1:8770/v1)
 # 安全承诺：不修改官方二进制、不提取 .gemini OAuth 凭据、死绑本机 127.0.0.1 回环
 
@@ -228,11 +228,19 @@ show_status() {
       fetch("http://127.0.0.1:'"$PORT"'/health").then(r=>r.json()).then(d=>{
         console.log("  订阅档位：", d.tier?.name || "待首次对话或查额度识别");
         console.log("  活跃会话：", d.activeSessions);
-        if (d.lastTurnMetrics) {
-          console.log("  最近一轮缓存命中率：", d.lastTurnMetrics.cacheHitPercent + "%");
+        const totals = d.totals || {};
+        const last = d.lastTurnMetrics;
+        const prior = d.lastUsageMetrics;
+        console.log("  请求 / 完成 / 有用量", totals.requests ?? "—", "/", totals.turns ?? 0, "/", totals.usageTurns ?? "—");
+        if (last) {
+          console.log("  第 " + last.turn + " 轮缓存命中率", last.cacheHitPercent == null ? "未提供" : last.cacheHitPercent + "%");
+          if (!last.hasUsage && prior) console.log("  最近有用量的是第 " + prior.turn + " 轮");
         }
-        console.log("  累计缓存省下 Token：", Number(d.totals?.cachedReadTokens || 0).toLocaleString());
-        console.log("  累计输入 / 输出 Token：", Number(d.totals?.inputTokens || 0).toLocaleString(), "/", Number(d.totals?.outputTokens || 0).toLocaleString());
+        if (totals.usageTurns) {
+          const sum = key => totals.reportedFields?.[key] ? totals[key].toLocaleString() : "未提供";
+          console.log("  累计缓存读取 Token", sum("cachedReadTokens"));
+          console.log("  累计输入 / 输出 Token", sum("inputTokens"), "/", sum("outputTokens"));
+        }
         if (Array.isArray(d.recentErrors) && d.recentErrors.length > 0) {
           console.log("  最近底层报错：", d.recentErrors[0].error);
         }
@@ -298,7 +306,7 @@ install_into_sillytavern() {
   local ui_dst="$st_dir/data/default-user/extensions/agy-acp-ui"
   mkdir -p "$plugin_dst" "$ui_dst/ui"
 
-  for f in package.json acp.js sessions.js bridge.js dashboard.js index.js standalone.js README.md LICENSE; do
+  for f in package.json acp.js sessions.js worldbook.js bridge.js dashboard.js index.js standalone.js README.md LICENSE; do
     if [ -f "$APP_DIR/$f" ]; then
       cp "$APP_DIR/$f" "$plugin_dst/$f"
     fi

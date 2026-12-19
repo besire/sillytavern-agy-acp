@@ -1,13 +1,13 @@
-// ACP 会话池 v1.1.14-p0.1：多锚点楼层指纹 + @Depth 连续 system 世界书抗误判 + hide 滑窗继承 + ACP 实时模型列表被动同步
+// ACP 会话池 v1.1.14-p1.1：多锚点楼层指纹 + @Depth 连续 system 世界书抗误判 + hide 滑窗继承 + ACP 实时模型列表被动同步
 import crypto from 'node:crypto';
 import path from 'node:path';
 import process from 'node:process';
 import { AcpClient, DEFAULT_AGY_PATH, isAndroidPlatform, normalizeProxyUrl } from './acp.js';
+import { MAX_DELTA_TOTAL_CHARS, planSystemSync } from './worldbook.js';
 
 const PREFERRED_TOOL_TEXT_KEYS = ['response', 'content', 'text', 'output', 'reply', 'story', 'message'];
 const OVERSIZED_PARA_LINE_DIFF_CHARS = 3000;
 const MAX_DELTA_UNIT_CHUNK_CHARS = 4000;
-const MAX_DELTA_TOTAL_CHARS = 20000;
 // 复用会话时允许随本轮用户输入附带的尾部固定锚点总字数上限（覆盖卢克之光 231 字 + 尾部格式/CoT 规则，同时避免万字静态块重复刷屏）
 const MAX_TAIL_ANCHOR_REPEAT_CHARS = 3500;
 // 同一对话最多并存的不同模型底座轨道数（主模型 + 副模型救场各占一轨，互不顶掉缓存，超出自动淘汰最久未用轨）
@@ -572,7 +572,7 @@ export function analyzeMessages(messages) {
     const role = String(msg.role || '');
     const text = extractTextContent(msg.content, msg.tool_calls);
     if (!text || !text.trim()) continue;
-    rawItems.push({ role, text });
+    rawItems.push({ role, text, number: i + 1 });
   }
 
   const chatStartIdx = findChatStartIndex(rawItems);
@@ -601,6 +601,8 @@ export function analyzeMessages(messages) {
   const dialogue = [];
   const history = [];
   const systemPositions = [];
+  const layout = { input: [], system: [], prompt: [] };
+  const initialDialogue = [];
 
   for (let i = 0; i < rawItems.length; i++) {
     const item = rawItems[i];
@@ -609,6 +611,8 @@ export function analyzeMessages(messages) {
     if (item.role === 'system') {
       systemSegments.push(item.text);
       systemPositions.push([i, item.text]);
+      layout.input.push(item.number + ' system');
+      layout.system.push(item.number);
       continue;
     }
 
@@ -616,6 +620,9 @@ export function analyzeMessages(messages) {
       continue;
     }
 
+    layout.input.push(item.number + ' ' + item.role);
+    if (i < activeTurnStartIdx) initialDialogue.push(item.number);
+    else layout.prompt.push(item.number);
     const hash = sha256Short(normalizeParagraphForFingerprint(item.text));
     const point = {
       role: item.role,
@@ -660,6 +667,7 @@ export function analyzeMessages(messages) {
   // 兜底：若极端情况下无任何 chatHistory 非 system 消息（如纯 system 请求或全在 pre 区）
   if (!promptBodyText && rawItems.length > 0) {
     const lastItem = rawItems[rawItems.length - 1];
+    layout.prompt.push(lastItem.number);
     promptBodyText = lastItem.text;
     playerUserText = lastItem.text;
   }
@@ -684,12 +692,22 @@ export function analyzeMessages(messages) {
     );
   }
   const systemPrompt = systemBlocks.join('\n\n');
+  layout.system = layout.system.concat(initialDialogue);
+  // A fixed end instruction follows the newest user as the conversation grows.
+  // Other positions are relative to the number of non-system messages before them.
+  const nonSystemCount = rawItems.length - systemPositions.length;
+  const systemSnapshot = systemPositions.map(([index, text], order) => {
+    const before = index - order;
+    return { position: before > 0 && before === nonSystemCount ? 'tail' : before, text };
+  });
 
   return {
     userText: promptBodyText,
     playerUserText,
     userHash: sha256Short(normalizeParagraphForFingerprint(playerUserText)),
     systemSegments,
+    systemSnapshot,
+    layout,
     systemFingerprint: sha256Short(JSON.stringify(systemPositions)),
     systemPrompt,
     history,
@@ -816,6 +834,7 @@ export class SessionPool {
    * @param {boolean} [options.includeThoughts]
    * @param {boolean} [options.autoRebuildOnEdit]
    * @param {boolean} [options.injectWorldbookDelta]
+   * @param {'strict'|'legacy'} [options.worldbookMode]
    * @param {boolean} [options.useSandbox]
    * @param {string} [options.proxyUrl]
    * @param {(level: string, event: string, meta?: object) => void} [options.log]
@@ -833,6 +852,7 @@ export class SessionPool {
     // 默认关闭前文微变强制重建，防止酒馆深度注入（@Depth）与提示词正则误杀缓存
     this.autoRebuildOnEdit = Boolean(options.autoRebuildOnEdit);
     this.injectWorldbookDelta = options.injectWorldbookDelta !== false;
+    this.worldbookMode = options.worldbookMode === 'legacy' ? 'legacy' : 'strict';
     // 安卓原生 Termux 非 Root 环境内核不支持 Linux User Namespace 沙箱，默认跳过避免首轮无效重试延迟（协议层仍 100% 拦截全部工具）
     this.useSandbox =
       options.useSandbox !== undefined
@@ -857,7 +877,14 @@ export class SessionPool {
     /** @type {Array<{ts: string, model: string, error: string}>} */
     this.recentErrors = [];
     this.lastTurnMetrics = null;
+    this.lastUsageMetrics = null;
     this.totals = {
+      requests: 0,
+      reportedFields: {},
+      usageTurns: 0,
+      systemCharsSent: 0,
+      promptCharsSent: 0,
+      deltaChars: 0,
       turns: 0,
       failedTurns: 0,
       reusedTurns: 0,
@@ -867,7 +894,7 @@ export class SessionPool {
       cachedReadTokens: 0,
       thoughtTokens: 0,
       totalTokens: 0,
-      byModel: {},
+      byModel: Object.create(null),
     };
 
     this.reapTimer = setInterval(() => {
@@ -942,6 +969,9 @@ export class SessionPool {
     if (typeof patch.injectWorldbookDelta === 'boolean') {
       this.injectWorldbookDelta = patch.injectWorldbookDelta;
     }
+    if (['strict', 'legacy'].includes(patch.worldbookMode)) {
+      this.worldbookMode = patch.worldbookMode;
+    }
     if (typeof patch.proxyUrl === 'string') {
       this.proxyUrl = normalizeProxyUrl(patch.proxyUrl);
     }
@@ -952,6 +982,7 @@ export class SessionPool {
       keepCacheOnReroll: this.keepCacheOnReroll,
       autoRebuildOnEdit: this.autoRebuildOnEdit,
       injectWorldbookDelta: this.injectWorldbookDelta,
+      worldbookMode: this.worldbookMode,
       hasCustomProxy: Boolean(this.proxyUrl),
     });
   }
@@ -1000,6 +1031,7 @@ export class SessionPool {
       ? 'scope-' + sha256Short(scope)
       : this.#resolveLegacyKey(computeChatKey(messages), analyzed);
 
+    this.totals.requests += 1;
     const task = async () => {
       if (signal?.aborted) {
         return {
@@ -1074,6 +1106,7 @@ export class SessionPool {
         lastActiveAt: new Date(entry.lastActiveAt).toISOString(),
         contextWindow: entry.client.contextWindow,
         lastUsage: entry.lastUsage || null,
+        deferredChars: entry.deferredChars ?? 0,
       });
     }
     return {
@@ -1086,10 +1119,12 @@ export class SessionPool {
       keepCacheOnReroll: this.keepCacheOnReroll,
       autoRebuildOnEdit: this.autoRebuildOnEdit,
       injectWorldbookDelta: this.injectWorldbookDelta,
+      worldbookMode: this.worldbookMode,
       tier: this.latestTier,
       warnings: this.warnings,
       recentErrors: this.recentErrors,
       lastTurnMetrics: this.lastTurnMetrics,
+      lastUsageMetrics: this.lastUsageMetrics,
       totals: this.totals,
       sessions: items,
     };
@@ -1115,61 +1150,55 @@ export class SessionPool {
     return next;
   }
 
-  #recordUsage(model, usage, { reused, rebuilt }) {
-    if (!usage || typeof usage !== 'object') return;
-    const input = Number(usage.inputTokens || 0);
-    const output = Number(usage.outputTokens || 0);
-    const cached = Number(usage.cachedReadTokens || 0);
-    const thought = Number(usage.thoughtTokens || 0);
-    const total = Number(usage.totalTokens || input + output);
-
-    this.totals.turns += 1;
-    if (reused) this.totals.reusedTurns += 1;
-    if (rebuilt) this.totals.rebuiltTurns += 1;
-    this.totals.inputTokens += input;
-    this.totals.outputTokens += output;
-    this.totals.cachedReadTokens += cached;
-    this.totals.thoughtTokens += thought;
-    this.totals.totalTokens += total;
-
-    const promptTotal = input + cached;
-    this.lastTurnMetrics = {
-      ts: new Date().toISOString(),
-      model: model || 'default',
-      reused,
-      rebuilt,
-      inputTokens: input,
-      cachedReadTokens: cached,
-      outputTokens: output,
-      thoughtTokens: thought,
-      cacheHitPercent: promptTotal > 0 ? Math.round((cached / promptTotal) * 1000) / 10 : 0,
-    };
-
-    if (thought >= 5000 || output >= 10000) {
-      this.addWarning(
-        'high_output_burn',
-        `最近一轮输出了 ${output.toLocaleString()} Token（含思考 ${thought.toLocaleString()}），输出单价远高于输入缓存。若掉额度过快，建议切到 -medium 或 -low 模型档位。`,
-      );
-    }
-
+  #recordTurn(model, usage, delivery) {
+    const totals = this.totals;
     const key = model || 'default';
-    if (!this.totals.byModel[key]) {
-      this.totals.byModel[key] = {
-        turns: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        cachedReadTokens: 0,
-        thoughtTokens: 0,
-        totalTokens: 0,
-      };
+    const bucket = totals.byModel[key] ??= {
+      turns: 0, usageTurns: 0, reportedFields: {}, inputTokens: 0, cachedReadTokens: 0,
+      thoughtTokens: 0, outputTokens: 0, totalTokens: 0,
+    };
+    if (delivery.reused) totals.reusedTurns++;
+    if (delivery.rebuilt) totals.rebuiltTurns++;
+    totals.systemCharsSent += delivery.systemCharsSent;
+    totals.promptCharsSent += delivery.promptCharsSent;
+    totals.deltaChars += delivery.deltaChars;
+
+    const input = usage?.inputTokens ?? null;
+    const cached = usage?.cachedReadTokens ?? null;
+    const output = usage?.outputTokens ?? null;
+    const thought = usage?.thoughtTokens ?? null;
+    const measured = input != null && cached != null && input + cached > 0;
+    for (const counters of [totals, bucket]) {
+      counters.turns++;
+      if (!usage) continue;
+      counters.usageTurns++;
+      for (const field of ['inputTokens', 'outputTokens', 'cachedReadTokens', 'thoughtTokens', 'totalTokens']) {
+        if (usage[field] == null) continue;
+        counters[field] += usage[field];
+        counters.reportedFields[field] = (counters.reportedFields[field] ?? 0) + 1;
+      }
     }
-    const bucket = this.totals.byModel[key];
-    bucket.turns += 1;
-    bucket.inputTokens += input;
-    bucket.outputTokens += output;
-    bucket.cachedReadTokens += cached;
-    bucket.thoughtTokens += thought;
-    bucket.totalTokens += total;
+
+    const metrics = {
+      ts: new Date().toISOString(), turn: totals.turns, model: key, hasUsage: Boolean(usage),
+      inputTokens: input, cachedReadTokens: cached, outputTokens: output, thoughtTokens: thought,
+      totalTokens: usage?.totalTokens ?? null,
+      cacheHitPercent: measured ? Math.round(cached * 1000 / (input + cached)) / 10 : null,
+    };
+    this.lastTurnMetrics = { ...metrics, ...delivery };
+    if (usage) this.lastUsageMetrics = metrics;
+
+    if (delivery.deferredChars) {
+      this.addWarning('worldbook_delta_batched',
+        `第 ${metrics.turn} 轮设定分批发送，完成时尚余 ${delivery.deferredChars.toLocaleString()} 字符。下一轮设定不变时继续补发。`);
+    } else if (delivery.largeRebuild) {
+      this.addWarning('worldbook_large_delta_rebuilt',
+        `第 ${metrics.turn} 轮设定有大幅变更，已新建会话并加载完整设定和可见历史。`);
+    }
+    if (thought >= 5000 || output >= 10000) {
+      this.addWarning('high_output_burn',
+        `第 ${metrics.turn} 轮输出 ${output?.toLocaleString() ?? '未提供'} Token，思考 ${thought?.toLocaleString() ?? '未提供'} Token。可按需选择较低思考档位。`);
+    }
   }
 
   #resolveLegacyKey(rawChatKey, analyzed) {
@@ -1205,7 +1234,7 @@ export class SessionPool {
    * 2. 超长非表格单段（>3000 字）自动按单换行细粒度去重分块，Markdown 表格按变更行分块，不再一刀切丢弃超长单段；
    * 3. 单轮新增设定 <= 20000 字时直接当轮完整注入保缓存；> 20000 字时优先触发一次干净会话重建全量同步（若刚重建过仍连续超 20000 字则自动降级为分批限额注入，未发块不打标留待下轮补发）。
    */
-  #planWorldbookDelta(entry, systemSegments) {
+  #planLegacyWorldbookDelta(entry, systemSegments) {
     const seenInPass = new Set();
     const zeroTextHashes = [];
     /** @type {Array<{ text: string, hashes: string[] }>} */
@@ -1444,33 +1473,36 @@ export class SessionPool {
       }
     }
 
-    // 3. 预规划动态世界书增量：若单轮一次性新增超过 20,000 字全新系统设定，自动重建一次干净会话全量同步并通知前端面板
+    // Capture configuration once. A live settings change must not relabel a turn already in flight.
+    const syncMode = this.injectWorldbookDelta ? this.worldbookMode : 'off';
     let plannedDelta = null;
     let rebuiltForLargeWorldbook = false;
-    if (entry && this.injectWorldbookDelta && analyzed.systemSegments.length > 0) {
-      plannedDelta = this.#planWorldbookDelta(entry, analyzed.systemSegments);
+    let worldbookAction = syncMode === 'off' ? 'off' : 'initial';
+    if (entry && syncMode !== 'off') {
+      if (entry.syncMode !== syncMode) {
+        plannedDelta = { shouldRebuild: true, action: 'mode-change' };
+      } else if (syncMode === 'strict') {
+        plannedDelta = planSystemSync(entry, analyzed.systemSnapshot);
+      } else {
+        plannedDelta = this.#planLegacyWorldbookDelta(entry, analyzed.systemSegments);
+      }
+      worldbookAction = plannedDelta.action ?? 'legacy';
       if (plannedDelta.shouldRebuild) {
+        rebuiltForLargeWorldbook = Boolean(plannedDelta.large || plannedDelta.rawTotalChars > MAX_DELTA_TOTAL_CHARS);
         this.sessions.delete(laneKey);
-        this.log('INFO', 'session_rebuilding_large_worldbook_delta', {
-          chatKey,
-          laneKey,
-          oldSessionId: entry.client.sessionId,
-          newSystemChars: plannedDelta.rawTotalChars,
+        this.log('INFO', 'session_rebuilding_worldbook_change', {
+          chatKey, laneKey, oldSessionId: entry.client.sessionId, worldbookAction, rebuiltForLargeWorldbook,
         });
-        this.addWarning(
-          'worldbook_large_delta_rebuilt',
-          `检测到本轮一次性新增了 ${plannedDelta.rawTotalChars.toLocaleString()} 字系统设定/世界书，已自动重建会话以 100% 完整加载新设定（后续轮次将自动恢复缓存）。`,
-        );
         await entry.client.close();
         entry = undefined;
         plannedDelta = null;
         rebuilt = true;
-        rebuiltForLargeWorldbook = true;
       }
     }
 
     const reused = Boolean(entry);
     let initialFirstTurnUser = analyzed.userText;
+    let systemCharsSent = 0;
 
     if (!entry) {
       // 同一 chatKey 下若已并存达到 MAX_LANES_PER_CHAT 条模型轨道，淘汰最久未使用的空闲轨道以控内存
@@ -1508,6 +1540,7 @@ export class SessionPool {
       if (analyzed.isSingleMergedUserMessage && analyzed.userText.length > 4000) {
         const splitPos = analyzed.userText.lastIndexOf('\n\n', analyzed.userText.length - 400);
         if (splitPos > 2000) {
+          analyzed.layout.system = analyzed.layout.prompt.slice();
           initialSystemPrompt = analyzed.userText.slice(0, splitPos);
           initialFirstTurnUser = analyzed.userText.slice(splitPos + 2);
         }
@@ -1535,6 +1568,11 @@ export class SessionPool {
         hasCompletedAnyTurn: false,
         lastTurnWasAborted: false,
         justRebuiltForLargeWorldbook: false,
+        systemSnapshot: null,
+        pendingWorldbook: null,
+        // Bound diagnostic output for large imported histories. Keep both endpoints visible.
+        initialLayout: Object.fromEntries(Object.entries(analyzed.layout).map(([key, items]) =>
+          [key, items.length > 48 ? [...items.slice(0, 24), '…', ...items.slice(-24)] : items])),
         knownParagraphHashes: new Set(),
         turnCount: 0,
         busy: true,
@@ -1558,6 +1596,7 @@ export class SessionPool {
       try {
         await client.start();
         await client.newSession({ systemPrompt: initialSystemPrompt });
+        systemCharsSent = initialSystemPrompt.length;
       } catch (err) {
         if (err && typeof err === 'object' && !err.stderrHint && client.recentStderr) {
           err.stderrHint = client.recentStderr;
@@ -1647,20 +1686,17 @@ export class SessionPool {
     let deltaWorldbookCount = 0;
     if (reused && plannedDelta && plannedDelta.count > 0 && plannedDelta.text) {
       deltaWorldbookCount = plannedDelta.count;
-      promptText = `[补充设定/动态世界书]\n${plannedDelta.text}\n\n${promptText}`;
+      const label = plannedDelta.action === 'replace-batch'
+        ? '动态世界书整体替换，撤销此前的动态设定。以下为新版第一批'
+        : plannedDelta.action === 'continue' ? '接续上批动态世界书' : '补充设定/动态世界书';
+      promptText = `[${label}]\n${plannedDelta.text}\n\n${promptText}`;
       this.log('INFO', 'session_worldbook_delta_injected', {
         chatKey,
         sessionId: entry.client.sessionId,
         deltaSegments: plannedDelta.count,
         deltaChars: plannedDelta.text.length,
-        deferredSegments: plannedDelta.deferredCount || 0,
+        deferredChars: plannedDelta.deferredChars || 0,
       });
-      if (plannedDelta.deferredCount > 0) {
-        this.addWarning(
-          'worldbook_delta_batched',
-          `本轮新增系统设定共 ${plannedDelta.rawTotalChars.toLocaleString()} 字，已先行注入 ${plannedDelta.text.length.toLocaleString()} 字，剩余 ${plannedDelta.deferredChars.toLocaleString()} 字未丢失，将在后续轮次继续补发（若非主动开启超大世界书，请检查预设是否含每轮大幅变动的随机宏）。`,
-        );
-      }
     }
 
     let promptStarted = false;
@@ -1709,9 +1745,17 @@ export class SessionPool {
       validateReply?.(turnResult);
 
       const gen = extractFloorAnchors(turnResult.text);
-      const knownParagraphHashes = reused
-        ? entry.knownParagraphHashes : buildInitialKnownParagraphHashes(analyzed.systemSegments);
-      for (const hash of plannedDelta?.hashesToCommit ?? []) knownParagraphHashes.add(hash);
+      const pendingWorldbook = plannedDelta?.pending ?? null;
+      const systemSnapshot = syncMode === 'strict' && !pendingWorldbook ? analyzed.systemSnapshot : null;
+      let knownParagraphHashes;
+      if (syncMode === 'legacy') {
+        knownParagraphHashes = reused ? entry.knownParagraphHashes : buildInitialKnownParagraphHashes(analyzed.systemSegments);
+        for (const hash of plannedDelta?.hashesToCommit ?? []) knownParagraphHashes.add(hash);
+      } else {
+        // Keep the diagnostic set limited to complete, delivered snapshots. Strict matching uses no hashes.
+        knownParagraphHashes = worldbookAction === 'unchanged' ? entry.knownParagraphHashes
+          : new Set((systemSnapshot ?? []).map(s => sha256Short(s.text)));
+      }
       // All validation is complete. Publish only the last successful turn, with no await in between.
       Object.assign(entry, {
         hasCompletedAnyTurn: true,
@@ -1731,14 +1775,19 @@ export class SessionPool {
           ...analyzed.dialogue,
           { role: 'assistant', text: turnResult.text, anchors: gen.anchors },
         ],
-        knownParagraphHashes,
+        knownParagraphHashes, syncMode, systemSnapshot, pendingWorldbook,
+        deferredChars: plannedDelta?.deferredChars ?? 0,
         justRebuiltForLargeWorldbook: rebuiltForLargeWorldbook || plannedDelta?.rawTotalChars > MAX_DELTA_TOTAL_CHARS,
         lastUsage: turnResult.usage,
       });
 
-      this.#recordUsage(confirmedModel, turnResult.usage, {
-        reused,
-        rebuilt,
+      const delivery = {
+        worldbookAction, systemCharsSent, promptCharsSent: promptText.length,
+        deltaChars: plannedDelta?.text?.length ?? 0, deferredChars: entry.deferredChars,
+        largeRebuild: rebuiltForLargeWorldbook,
+      };
+      this.#recordTurn(confirmedModel, turnResult.usage, {
+        reused, rebuilt, ...delivery, layout: entry.initialLayout,
       });
 
       this.log('INFO', 'session_turn_completed', {
@@ -1751,7 +1800,7 @@ export class SessionPool {
         bridgedTurnsCount,
         deltaWorldbookCount,
         model: confirmedModel,
-        promptCharsSent: promptText.length,
+        ...delivery,
         userChars: effectivePlayerUserText.length,
         replyChars: turnResult.text.length,
         permissionDeniedCount: turnResult.permissionDeniedCount || 0,

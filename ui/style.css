@@ -156,6 +156,23 @@
   margin-bottom: 8px;
 }
 
+.agy-acp-note {
+  margin: 6px 0 10px;
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.agy-acp-note summary {
+  cursor: pointer;
+}
+
+#agy-acp-turn-layout {
+  white-space: pre-line;
+  max-height: 12em;
+  overflow: auto;
+}
+
 .agy-acp-stat-card {
   padding: 6px 8px;
   border-radius: 6px;

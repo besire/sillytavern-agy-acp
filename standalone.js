@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 独立桥接模式 v1.1.14-p0.1（专为安卓 Termux 本地桥接 Tavo / OMate / ChatterUI / 酒馆 与 Docker 宿主机设计）：
+// 独立桥接模式 v1.1.14-p1.1（专为安卓 Termux 本地桥接 Tavo / OMate / ChatterUI / 酒馆 与 Docker 宿主机设计）：
 // 强制仅监听本机回环 127.0.0.1:8770：
 // - OpenAI 兼容端点：http://127.0.0.1:8770/v1
 // - 手机/桌面本地可视化控制台：http://127.0.0.1:8770/ （支持浏览器「添加到主屏幕」作为本地 App 使用）
@@ -19,7 +19,7 @@ import {
 import { createBridgeServer } from './bridge.js';
 import { SessionPool } from './sessions.js';
 
-const VERSION = '1.1.14-p0.1';
+const VERSION = '1.1.14-p1.1';
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(ROOT_DIR, 'agy-acp.log');
 const CONFIG_FILE = path.join(ROOT_DIR, 'runtime-config.json');
@@ -34,6 +34,7 @@ const DEFAULT_INLINE_ERRORS = process.env.AGY_ACP_INLINE_ERRORS !== '0';
 const DEFAULT_REWIND_REBUILD = process.env.AGY_ACP_REWIND_REBUILD !== '0';
 const DEFAULT_KEEP_REROLL_CACHE = process.env.AGY_ACP_KEEP_REROLL_CACHE === '1';
 const DEFAULT_AUTO_REBUILD = process.env.AGY_ACP_AUTO_REBUILD === '1';
+const DEFAULT_WORLDBOOK_MODE = process.env.AGY_ACP_WORLDBOOK_MODE === 'legacy' ? 'legacy' : 'strict';
 const DEFAULT_WORLDBOOK_DELTA = process.env.AGY_ACP_WORLDBOOK_DELTA !== '0';
 const DEFAULT_PROXY_URL = normalizeProxyUrl(process.env.AGY_ACP_PROXY || '');
 const HEARTBEAT_MS = Math.max(5, Number(process.env.AGY_ACP_HEARTBEAT_SECONDS || 10)) * 1000;
@@ -63,6 +64,7 @@ function savePersistedConfig(cfg) {
       keepCacheOnReroll: cfg.keepCacheOnReroll,
       autoRebuildOnEdit: cfg.autoRebuildOnEdit,
       injectWorldbookDelta: cfg.injectWorldbookDelta,
+      worldbookMode: cfg.worldbookMode,
       proxyUrl: cfg.proxyUrl,
     };
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(payload, null, 2) + '\n', 'utf8');
@@ -87,6 +89,7 @@ let runtimeConfig = {
     typeof savedCfg.keepCacheOnReroll === 'boolean' ? savedCfg.keepCacheOnReroll : DEFAULT_KEEP_REROLL_CACHE,
   autoRebuildOnEdit:
     typeof savedCfg.autoRebuildOnEdit === 'boolean' ? savedCfg.autoRebuildOnEdit : DEFAULT_AUTO_REBUILD,
+  worldbookMode: ['strict', 'legacy'].includes(savedCfg.worldbookMode) ? savedCfg.worldbookMode : DEFAULT_WORLDBOOK_MODE,
   injectWorldbookDelta:
     typeof savedCfg.injectWorldbookDelta === 'boolean'
       ? savedCfg.injectWorldbookDelta
@@ -149,6 +152,7 @@ const sessionPool = new SessionPool({
   keepCacheOnReroll: runtimeConfig.keepCacheOnReroll,
   autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
   injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
+  worldbookMode: runtimeConfig.worldbookMode,
   proxyUrl: runtimeConfig.proxyUrl,
   onModelsDiscovered: (list) => modelRegistry.syncFromSession(list),
   useSandbox: !isAndroidPlatform(),
@@ -175,6 +179,9 @@ function applyConfigPatch(body = {}) {
   if (typeof body.autoRebuildOnEdit === 'boolean') {
     runtimeConfig.autoRebuildOnEdit = body.autoRebuildOnEdit;
   }
+  if (['strict', 'legacy'].includes(body.worldbookMode)) {
+    runtimeConfig.worldbookMode = body.worldbookMode;
+  }
   if (typeof body.injectWorldbookDelta === 'boolean') {
     runtimeConfig.injectWorldbookDelta = body.injectWorldbookDelta;
   }
@@ -189,6 +196,7 @@ function applyConfigPatch(body = {}) {
     keepCacheOnReroll: runtimeConfig.keepCacheOnReroll,
     autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
     injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
+    worldbookMode: runtimeConfig.worldbookMode,
     proxyUrl: runtimeConfig.proxyUrl,
   });
 

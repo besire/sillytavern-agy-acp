@@ -15,7 +15,7 @@ import {
 import { createBridgeServer } from './bridge.js';
 import { SessionPool } from './sessions.js';
 
-const PLUGIN_VERSION = '1.1.14-p0.1';
+const PLUGIN_VERSION = '1.1.14-p1.1';
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_FILE = path.join(PLUGIN_DIR, 'agy-acp.log');
 const CONFIG_FILE = path.join(PLUGIN_DIR, 'runtime-config.json');
@@ -30,6 +30,7 @@ const DEFAULT_INLINE_ERRORS = process.env.AGY_ACP_INLINE_ERRORS !== '0';
 const DEFAULT_REWIND_REBUILD = process.env.AGY_ACP_REWIND_REBUILD !== '0';
 const DEFAULT_KEEP_REROLL_CACHE = process.env.AGY_ACP_KEEP_REROLL_CACHE === '1';
 const DEFAULT_AUTO_REBUILD = process.env.AGY_ACP_AUTO_REBUILD === '1';
+const DEFAULT_WORLDBOOK_MODE = process.env.AGY_ACP_WORLDBOOK_MODE === 'legacy' ? 'legacy' : 'strict';
 const DEFAULT_WORLDBOOK_DELTA = process.env.AGY_ACP_WORLDBOOK_DELTA !== '0';
 const DEFAULT_PROXY_URL = normalizeProxyUrl(process.env.AGY_ACP_PROXY || '');
 const HEARTBEAT_MS = Math.max(5, Number(process.env.AGY_ACP_HEARTBEAT_SECONDS || 10)) * 1000;
@@ -65,6 +66,7 @@ function savePersistedConfig(cfg) {
       keepCacheOnReroll: cfg.keepCacheOnReroll,
       autoRebuildOnEdit: cfg.autoRebuildOnEdit,
       injectWorldbookDelta: cfg.injectWorldbookDelta,
+      worldbookMode: cfg.worldbookMode,
       proxyUrl: cfg.proxyUrl,
     };
     fs.writeFileSync(CONFIG_FILE, JSON.stringify(payload, null, 2) + '\n', 'utf8');
@@ -97,6 +99,7 @@ let runtimeConfig = {
       : DEFAULT_KEEP_REROLL_CACHE,
   autoRebuildOnEdit:
     typeof savedCfg.autoRebuildOnEdit === 'boolean' ? savedCfg.autoRebuildOnEdit : DEFAULT_AUTO_REBUILD,
+  worldbookMode: ['strict', 'legacy'].includes(savedCfg.worldbookMode) ? savedCfg.worldbookMode : DEFAULT_WORLDBOOK_MODE,
   injectWorldbookDelta:
     typeof savedCfg.injectWorldbookDelta === 'boolean'
       ? savedCfg.injectWorldbookDelta
@@ -256,6 +259,9 @@ export async function init(router) {
     if (typeof body.autoRebuildOnEdit === 'boolean') {
       runtimeConfig.autoRebuildOnEdit = body.autoRebuildOnEdit;
     }
+    if (['strict', 'legacy'].includes(body.worldbookMode)) {
+      runtimeConfig.worldbookMode = body.worldbookMode;
+    }
     if (typeof body.injectWorldbookDelta === 'boolean') {
       runtimeConfig.injectWorldbookDelta = body.injectWorldbookDelta;
     }
@@ -270,6 +276,7 @@ export async function init(router) {
       keepCacheOnReroll: runtimeConfig.keepCacheOnReroll,
       autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
       injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
+      worldbookMode: runtimeConfig.worldbookMode,
       proxyUrl: runtimeConfig.proxyUrl,
     });
 
@@ -329,6 +336,7 @@ export async function init(router) {
     keepCacheOnReroll: runtimeConfig.keepCacheOnReroll,
     autoRebuildOnEdit: runtimeConfig.autoRebuildOnEdit,
     injectWorldbookDelta: runtimeConfig.injectWorldbookDelta,
+    worldbookMode: runtimeConfig.worldbookMode,
     proxyUrl: runtimeConfig.proxyUrl,
     onModelsDiscovered: (list) => modelRegistry.syncFromSession(list),
     useSandbox: !isAndroidPlatform(),
